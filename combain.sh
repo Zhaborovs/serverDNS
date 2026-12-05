@@ -41,8 +41,10 @@ require_root
 
 print_banner() {
     clear || true
-    local cur_ip
-    cur_ip="$(detect_server_ip 2>/dev/null || echo 'не определен')"
+    local cur_ip="${SERVER_IP:-}"
+    if [[ -z "$cur_ip" ]]; then
+        cur_ip="$(detect_server_ip 2>/dev/null || echo 'не определен')"
+    fi
     echo -e "${CYAN}====================================================================${NC}"
     echo -e "${BOLD}   SERVER-COMBAIN  |  DNS + SNIProxy + Xray/CDN + AWG 3.1 + Decoy${NC}"
     echo -e "${CYAN}====================================================================${NC}"
@@ -72,66 +74,72 @@ menu_quick_change_ip() {
 }
 
 menu_migration_and_backup() {
-    echo ""
-    echo -e "${BOLD}--- Переезд со старого сервера и резервное копирование ---${NC}"
-    echo " 1) Создать архив бэкапа (локально + временная ссылка на скачивание на 1 час)"
-    echo " 2) Восстановить из бэкапа через Drag&Drop веб-страницу (активна 1 час)"
-    echo " 3) Восстановить из бэкапа по URL или локальному пути (.tar.gz)"
-    echo " 4) Стянуть бэкап напрямую со старого сервера по SSH/SCP"
-    echo " 0) Назад"
-    read -rp "Выберите действие [0-4]: " sub_choice
-    case "$sub_choice" in
-        1) mod_backup_create ;;
-        2) mod_backup_start_drop_portal "upload" ;;
-        3) mod_backup_restore_from_path_or_url ;;
-        4) mod_backup_pull_ssh ;;
-        0) return 0 ;;
-        *) log_warn "Неверный выбор." ;;
-    esac
+    while true; do
+        echo ""
+        echo -e "${BOLD}--- Переезд со старого сервера и резервное копирование ---${NC}"
+        echo " 1) Создать архив бэкапа (локально + временная ссылка на скачивание на 1 час)"
+        echo " 2) Восстановить из бэкапа через Drag&Drop веб-страницу (активна 1 час)"
+        echo " 3) Восстановить из бэкапа по URL или локальному пути (.tar.gz)"
+        echo " 4) Стянуть бэкап напрямую со старого сервера по SSH/SCP"
+        echo " 0) Назад"
+        read -rp "Выберите действие [0-4]: " sub_choice
+        case "$sub_choice" in
+            1) run_menu_safe mod_backup_create ;;
+            2) run_menu_safe mod_backup_start_drop_portal "upload" ;;
+            3) run_menu_safe mod_backup_restore_from_path_or_url ;;
+            4) run_menu_safe mod_backup_pull_ssh ;;
+            0) return 0 ;;
+            *) log_warn "Неверный выбор." ;;
+        esac
+    done
 }
 
 menu_geo_domains() {
-    echo ""
-    echo -e "${BOLD}--- Управление доменами обхода геоблокировок (AdGuard + SNIProxy) ---${NC}"
-    echo " 1) Применить/обновить полный пресет из config/presets/geo_domains.list"
-    echo " 2) Добавить новый домен (синхронно в AdGuard Home и sniproxy.conf)"
-    echo " 3) Удалить домен из списков обхода"
-    echo " 4) Показать текущий список активных доменов"
-    echo " 0) Назад"
-    read -rp "Выберите действие [0-4]: " dom_choice
-    case "$dom_choice" in
-        1) mod_adguard_apply_geo_preset && mod_sniproxy_sync_domains ;;
-        2) mod_adguard_add_domain_interactive && mod_sniproxy_sync_domains ;;
-        3) mod_adguard_remove_domain_interactive && mod_sniproxy_sync_domains ;;
-        4) mod_adguard_list_domains ;;
-        0) return 0 ;;
-        *) log_warn "Неверный выбор." ;;
-    esac
+    while true; do
+        echo ""
+        echo -e "${BOLD}--- Управление доменами обхода геоблокировок (AdGuard + SNIProxy) ---${NC}"
+        echo " 1) Применить/обновить полный пресет из config/presets/geo_domains.list"
+        echo " 2) Добавить новый домен (синхронно в AdGuard Home и sniproxy.conf)"
+        echo " 3) Удалить домен из списков обхода"
+        echo " 4) Показать текущий список активных доменов"
+        echo " 0) Назад"
+        read -rp "Выберите действие [0-4]: " dom_choice
+        case "$dom_choice" in
+            1) run_menu_safe mod_adguard_apply_geo_preset; run_menu_safe mod_sniproxy_sync_domains ;;
+            2) run_menu_safe mod_adguard_add_domain_interactive; run_menu_safe mod_sniproxy_sync_domains ;;
+            3) run_menu_safe mod_adguard_remove_domain_interactive; run_menu_safe mod_sniproxy_sync_domains ;;
+            4) run_menu_safe mod_adguard_list_domains ;;
+            0) return 0 ;;
+            *) log_warn "Неверный выбор." ;;
+        esac
+    done
 }
 
 menu_vpn_management() {
-    echo ""
-    echo -e "${BOLD}--- Управление VPN, CDN и Telegram Proxy ---${NC}"
-    echo " 1) Настроить/обновить домены VK Cloud CDN и Yandex Cloud CDN"
-    echo " 2) Добавить клиента AmneziaWG (AWG 3.1) и получить .conf / vpn://"
-    echo " 3) Пересоздать ключи / порты Telegram Proxy (MTProto + SOCKS5)"
-    echo " 4) Обновить файлы сайта-заглушки и загрузить пак видео-котиков"
-    echo " 5) Показать инструкцию по настройке VK/Yandex CDN"
-    echo " 6) Показать QR-коды подключений (Подписка / VLESS / AWG / TG)"
-    echo " 7) Единая подписка: управление внешними нодами (2-3 сервера)"
-    echo " 0) Назад"
-    read -rp "Выберите действие [0-7]: " vpn_choice
-    case "$vpn_choice" in
-        1) mod_xray_configure_cdn_domains ;;
-        2) mod_amneziawg_add_client ;;
-        3) mod_telegram_proxy_setup "regen" ;;
-        4) mod_ssl_nginx_update_decoy ;;
-        5) less "${PROJECT_ROOT}/docs/cdn_whitelist_guide.md" || cat "${PROJECT_ROOT}/docs/cdn_whitelist_guide.md" ;;
-        6) mod_dashboard_qr_menu ;;
-        7) mod_xray_manage_extra_sub_nodes ;;
-        0) return 0 ;;
-        *) log_warn "Неверный выбор." ;;
-    esac
+    while true; do
+        echo ""
+        echo -e "${BOLD}--- Управление VPN, CDN и Telegram Proxy ---${NC}"
+        echo " 1) Настроить/обновить домены VK Cloud CDN и Yandex Cloud CDN"
+        echo " 2) Добавить клиента AmneziaWG (AWG 3.1) и получить .conf / vpn://"
+        echo " 3) Пересоздать ключи / порты Telegram Proxy (MTProto + SOCKS5)"
+        echo " 4) Обновить файлы сайта-заглушки и загрузить пак видео-котиков"
+        echo " 5) Показать инструкцию по настройке VK/Yandex CDN"
+        echo " 6) Показать QR-коды подключений (Подписка / VLESS / AWG / TG)"
+        echo " 7) Единая подписка: управление внешними нодами (2-3 сервера)"
+        echo " 0) Назад"
+        read -rp "Выберите действие [0-7]: " vpn_choice
+        case "$vpn_choice" in
+            1) run_menu_safe mod_xray_configure_cdn_domains ;;
+            2) run_menu_safe mod_amneziawg_add_client ;;
+            3) run_menu_safe mod_telegram_proxy_setup "regen" ;;
+            4) run_menu_safe mod_ssl_nginx_update_decoy ;;
+            5) less "${PROJECT_ROOT}/docs/cdn_whitelist_guide.md" 2>/dev/null || cat "${PROJECT_ROOT}/docs/cdn_whitelist_guide.md" || true ;;
+            6) mod_dashboard_qr_menu ;;
+            7) mod_xray_manage_extra_sub_nodes ;;
+            0) return 0 ;;
+            *) log_warn "Неверный выбор." ;;
+        esac
+    done
 }
 
 menu_credentials() {
@@ -208,13 +216,13 @@ interactive_loop() {
         echo " 11. Быстрое управление пользователями (создать comb:// / сбросить устройства)"
         echo " 0. Выход"
         echo ""
-        read -rp "Выберите пункт [0-11]: " choice
+        read -rp "Выберите пункт [0-11]: " choice || exit 0
         case "$choice" in
-            1) menu_full_install ;;
-            2) menu_quick_change_ip ;;
-            3) menu_migration_and_backup ;;
-            4) menu_geo_domains ;;
-            5) menu_vpn_management ;;
+            1) run_menu_safe menu_full_install ;;
+            2) run_menu_safe menu_quick_change_ip ;;
+            3) menu_migration_and_backup; continue ;;
+            4) menu_geo_domains; continue ;;
+            5) menu_vpn_management; continue ;;
             6) mod_dashboard_info_menu; continue ;;
             7) menu_credentials; continue ;;
             8) mod_dashboard_qr_menu; continue ;;
@@ -225,7 +233,7 @@ interactive_loop() {
             *) log_warn "Некорректный пункт меню." ;;
         esac
         echo ""
-        read -rp "Нажмите Enter для возврата в меню..." _
+        read -rp "Нажмите Enter для возврата в меню..." _ || exit 0
     done
 }
 
@@ -262,14 +270,18 @@ main() {
             ;;
         change-ip)
             menu_quick_change_ip
-            [[ -t 0 ]] && interactive_loop
+            if [[ -t 0 ]]; then
+                interactive_loop
+            fi
             ;;
         migrate|backup)
             menu_migration_and_backup
             ;;
         install)
             menu_full_install
-            [[ -t 0 ]] && interactive_loop
+            if [[ -t 0 ]]; then
+                interactive_loop
+            fi
             ;;
         *)
             echo "Использование: combain [info [--all] | users | user add <имя> | qr | mesh | service | update [--cluster] | install | change-ip | migrate]"

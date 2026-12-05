@@ -18,6 +18,20 @@ log_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 log_step()  { echo -e "\n${BOLD}${BLUE}==> $*${NC}"; }
 
+# Безопасный запуск пункта интерактивного меню: сохраняет строгий `set -Eeuo pipefail`
+# внутри шага, но при ошибке не выбрасывает администратора из меню combain в шелл.
+run_menu_safe() {
+    local rc=0
+    ( set -Eeuo pipefail; "$@" ) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        log_warn "Действие завершилось с кодом ${rc} (возврат в меню)."
+    fi
+    if declare -f state_load_silent >/dev/null 2>&1; then
+        state_load_silent
+    fi
+    return 0
+}
+
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
         log_err "Требуются права суперпользователя (root)."

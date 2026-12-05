@@ -644,49 +644,55 @@ mod_mesh_users_menu() {
                 days="${days:-0}"
                 read -rp "Заметка (опционально, напр. телефон + ноутбук): " note
 
-                out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-add --state-dir "${STATE_DIR}" \
+                if out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-add --state-dir "${STATE_DIR}" \
                     --username "$uname" \
                     --max-devices "$max_dev" \
                     --days "$days" \
-                    --note "$note")"
-                _mesh_print_user_output_and_qr "$uname" "$out"
+                    --note "$note")"; then
+                    _mesh_print_user_output_and_qr "$uname" "$out"
+                else
+                    log_warn "Не удалось создать пользователя '${uname}' (возможно, логин уже занят или некорректен)."
+                fi
                 ;;
             2)
-                python3 "$py_bin" user-list --state-dir "${STATE_DIR}"
+                python3 "$py_bin" user-list --state-dir "${STATE_DIR}" || log_warn "Не удалось получить список пользователей."
                 ;;
             3)
                 local days
                 if _mesh_pick_user_interactive "Продлить пользователя" "$py_bin"; then
                     read -rp "На сколько дней продлить [30]: " days
                     days="${days:-30}"
-                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-extend --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" --days "$days"
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-extend --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" --days "$days" || log_warn "Не удалось продлить пользователя."
                 fi
                 ;;
             4)
                 if _mesh_pick_user_interactive "Сбросить устройства у пользователя" "$py_bin"; then
-                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" || log_warn "Не удалось сбросить устройства."
                 fi
                 ;;
             5)
                 if _mesh_pick_user_interactive "Перевыпустить код и токен для пользователя" "$py_bin"; then
                     if python3 "$py_bin" --help 2>&1 | grep -q 'user-rotate'; then
                         local rot_out=""
-                        rot_out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-rotate --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME")"
-                        _mesh_print_user_output_and_qr "$_PICKED_USERNAME" "$rot_out"
+                        if rot_out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-rotate --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME")"; then
+                            _mesh_print_user_output_and_qr "$_PICKED_USERNAME" "$rot_out"
+                        else
+                            log_warn "Не удалось перевыпустить доступ для '${_PICKED_USERNAME}'."
+                        fi
                     else
                         log_warn "Команда user-rotate не найдена в текущей ревизии combain_mesh.py; выполняю сброс устройств."
-                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" || true
                     fi
                 fi
                 ;;
             6)
                 if _mesh_pick_user_interactive "Отключить пользователя" "$py_bin"; then
-                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-disable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-disable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" || log_warn "Не удалось отключить пользователя."
                 fi
                 ;;
             7)
                 if _mesh_pick_user_interactive "Включить пользователя" "$py_bin"; then
-                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-enable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-enable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" || log_warn "Не удалось включить пользователя."
                 fi
                 ;;
             0) return 0 ;;
@@ -770,7 +776,7 @@ mod_mesh_show_status() {
 
     echo ""
     echo -e "${BOLD}=== Статус сервиса combain-mesh.service ===${NC}"
-    systemctl status combain-mesh.service --no-pager -l 2>/dev/null | head -n 15 || log_warn "Сервис combain-mesh.service не активен."
+    SYSTEMD_PAGER=cat systemctl status combain-mesh.service --no-pager -l -n 10 2>/dev/null || log_warn "Сервис combain-mesh.service не активен."
 
     echo ""
     echo -e "${BOLD}=== Приватная сеть WireGuard (${MESH_IFACE}) ===${NC}"
@@ -1005,28 +1011,30 @@ mod_mesh_menu() {
         read -rp "Выберите действие [0-9]: " mesh_choice
 
         case "$mesh_choice" in
-            1) mod_mesh_init_node ;;
-            2) mod_mesh_create_invite ;;
-            3) mod_mesh_join_by_invite ;;
-            4) mod_mesh_set_node_role ;;
+            1) run_menu_safe mod_mesh_init_node ;;
+            2) run_menu_safe mod_mesh_create_invite ;;
+            3) run_menu_safe mod_mesh_join_by_invite ;;
+            4) run_menu_safe mod_mesh_set_node_role ;;
             5) mod_mesh_users_menu ;;
             6)
-                mod_mesh_show_status
+                run_menu_safe mod_mesh_show_status
                 if _mesh_require_cli; then
                     python3 "$(_mesh_py_bin)" cascade-target --state-dir "${STATE_DIR}" || true
                 fi
                 ;;
             7)
                 if _mesh_require_cli; then
-                    python3 "$(_mesh_py_bin)" sync-now --state-dir "${STATE_DIR}"
+                    python3 "$(_mesh_py_bin)" sync-now --state-dir "${STATE_DIR}" || log_warn "Синхронизация не выполнена."
                 fi
                 ;;
             8)
                 mod_mesh_show_node_card
                 read -rp "Добавить пира вручную прямо сейчас? [y/N]: " ans_jp
-                [[ "${ans_jp,,}" == "y" ]] && mod_mesh_join_peer
+                if [[ "${ans_jp,,}" == "y" ]]; then
+                    run_menu_safe mod_mesh_join_peer
+                fi
                 ;;
-            9) mod_mesh_ru_relay_guide ;;
+            9) run_menu_safe mod_mesh_ru_relay_guide ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac

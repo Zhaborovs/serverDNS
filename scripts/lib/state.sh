@@ -57,9 +57,16 @@ state_ensure_runtime_defaults() {
         fi
         state_set "USERS_ADMIN_PATH" "usr-${rnd_sfx}"
     fi
-    [[ -z "${NGINX_IP_AUTH_PORT:-}" ]]     && state_set "NGINX_IP_AUTH_PORT" "8445"
-    [[ -z "${NGINX_INTERNAL_PP_PORT:-}" ]] && state_set "NGINX_INTERNAL_PP_PORT" "8446"
-    [[ -z "${NGINX_IP_AUTH_PP_PORT:-}" ]]  && state_set "NGINX_IP_AUTH_PP_PORT" "8447"
+    if [[ -z "${NGINX_IP_AUTH_PORT:-}" ]]; then
+        state_set "NGINX_IP_AUTH_PORT" "8445"
+    fi
+    if [[ -z "${NGINX_INTERNAL_PP_PORT:-}" ]]; then
+        state_set "NGINX_INTERNAL_PP_PORT" "8446"
+    fi
+    if [[ -z "${NGINX_IP_AUTH_PP_PORT:-}" ]]; then
+        state_set "NGINX_IP_AUTH_PP_PORT" "8447"
+    fi
+    return 0
 }
 
 # Интерактивный опрос параметров домена, DNS-режима и генерация случайных секретов

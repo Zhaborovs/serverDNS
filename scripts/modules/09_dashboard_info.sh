@@ -336,7 +336,7 @@ mod_dashboard_qr_menu() {
                         cname="$(basename "$f" .vpn)"
                         cname="${cname#awg_}"
                         echo "  ${i}) ${cname}"
-                        ((i++))
+                        ((++i))
                     done
                     read -rp "Выберите профиль [1-${#awg_files[@]}, Enter = 1]: " awg_idx
                     awg_idx="${awg_idx:-1}"

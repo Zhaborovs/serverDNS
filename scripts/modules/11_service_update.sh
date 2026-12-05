@@ -207,11 +207,11 @@ mod_service_menu() {
         read -rp "Выберите действие [0-5]: " svc_choice
 
         case "$svc_choice" in
-            1) mod_service_update_local ;;
-            2) mod_service_update_cluster ;;
-            3) mod_service_update_docker ;;
-            4) mod_service_health_status ;;
-            5) mod_service_set_country ;;
+            1) run_menu_safe mod_service_update_local ;;
+            2) run_menu_safe mod_service_update_cluster ;;
+            3) run_menu_safe mod_service_update_docker ;;
+            4) run_menu_safe mod_service_health_status ;;
+            5) run_menu_safe mod_service_set_country ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac
