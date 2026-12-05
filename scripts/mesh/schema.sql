@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     awg_port INTEGER NOT NULL DEFAULT 0,
     wg_pubkey TEXT NOT NULL DEFAULT '',
     wg_port INTEGER NOT NULL DEFAULT 51829,
+    ip_spki_pin TEXT NOT NULL DEFAULT '',
+    custom_dot_port INTEGER NOT NULL DEFAULT 0,
+    dns_capable INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'online',
     last_seen INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
@@ -29,11 +32,13 @@ CREATE TABLE IF NOT EXISTS nodes (
 
 CREATE TABLE IF NOT EXISTS users (
     user_id TEXT PRIMARY KEY,
-    username TEXT UNIQUE NOT NULL,
+    username TEXT UNIQUE NOT NULL COLLATE NOCASE,
     uuid TEXT NOT NULL,
     sub_token TEXT UNIQUE NOT NULL,
+    scram_verifier TEXT NOT NULL DEFAULT '',
     max_devices INTEGER NOT NULL DEFAULT 3,
     expires_at INTEGER NOT NULL DEFAULT 0,
+    last_self_reset_at INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     note TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL DEFAULT 0,
@@ -43,6 +48,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS user_devices (
     user_id TEXT NOT NULL,
     hwid TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
     last_ip TEXT NOT NULL DEFAULT '',
     last_seen INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,

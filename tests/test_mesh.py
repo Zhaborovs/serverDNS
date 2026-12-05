@@ -601,6 +601,620 @@ class TestCombainMesh(unittest.TestCase):
                 dba.mark_node_status("nl-1", "offline")
                 self.assertIsNone(dba.select_cascade_exit(local_node_id="ru-1"))
 
+    # ------------------------------------------------------------------
+    # 5. Schema Migration, Case-Insensitive Users, SCRAM-SHA-256-PLUS,
+    #    Port 8445 Isolation, Self-Reset, .mobileconfig & Web Admin
+    # ------------------------------------------------------------------
+
+    def test_schema_migration_case_insensitive_username_and_lww_new_columns(self) -> None:
+        from scripts.mesh.mesh_db import compute_spki_pin_from_cert_der, compute_synth_sni, extract_first_pem_cert_der
+
+        legacy_db_path = self.tmpdir / "legacy_pre_v2.db"
+        conn = sqlite3.connect(str(legacy_db_path))
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE nodes (
+                    node_id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL, public_ip TEXT NOT NULL DEFAULT '',
+                    mesh_ip TEXT NOT NULL DEFAULT '', base_domain TEXT NOT NULL DEFAULT '',
+                    dns_domain TEXT NOT NULL DEFAULT '', xhttp_path TEXT NOT NULL DEFAULT '',
+                    ws_path TEXT NOT NULL DEFAULT '', vless_pub_key TEXT NOT NULL DEFAULT '',
+                    awg_port INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'online',
+                    last_seen INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE users (
+                    user_id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+                    uuid TEXT NOT NULL, sub_token TEXT UNIQUE NOT NULL,
+                    max_devices INTEGER NOT NULL DEFAULT 3, expires_at INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1, note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE user_devices (
+                    user_id TEXT NOT NULL, hwid TEXT NOT NULL,
+                    last_ip TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(user_id, hwid)
+                );
+                """
+            )
+        conn.close()
+
+        peer_db_path = self.tmpdir / "peer_v2.db"
+        with MeshDB(legacy_db_path) as db1, MeshDB(peer_db_path) as db2:
+            # Verify synthetic SNI & SPKI ASN.1 DER extraction against OpenSSL test vector
+            sample_ip_pem = (
+                "-----BEGIN CERTIFICATE-----\n"
+                "MIIBhDCCASugAwIBAgIUFjIXHhtRIiCpHBDDvbisGoVy3OgwCgYIKoZIzj0EAwIw\n"
+                "GDEWMBQGA1UEAwwNZWRnZS5pbnRlcm5hbDAeFw0yNjEyMDUyMjMxMjVaFw0yNzEy\n"
+                "MDUyMjMxMjVaMBgxFjAUBgNVBAMMDWVkZ2UuaW50ZXJuYWwwWTATBgcqhkjOPQIB\n"
+                "BggqhkjOPQMBBwNCAATZrO0vN8/F3taPPuiSdh0OqgqwHKPmmj1Q/DlNaE2H8JMV\n"
+                "X/eylbQhvKBHZ0QCe4bjfQt1XqBN7ynctb3w5iJQo1MwUTAdBgNVHQ4EFgQUhW23\n"
+                "bcNZRRqMMEt/mY7Oc7lLzZIwHwYDVR0jBBgwFoAUhW23bcNZRRqMMEt/mY7Oc7lL\n"
+                "zZIwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBvPJreZOE7ixNU\n"
+                "50asWjuh1VhLvMjzIglqtQOM7KCjZgIgfRKkRT7iqIokQmCUwKNtT63UILdtUIB3\n"
+                "ohOFktEEar4=\n"
+                "-----END CERTIFICATE-----\n"
+            )
+            cert_der = extract_first_pem_cert_der(sample_ip_pem)
+            self.assertEqual(compute_spki_pin_from_cert_der(cert_der), "1izbouYFUe59kEPC_kn6rg")
+            self.assertEqual(
+                compute_synth_sni("[2001:0db8:0000:0000:0000:0000:0000:0001]"),
+                compute_synth_sni("2001:db8::1"),
+            )
+
+            db1.upsert_node(
+                node_id="de-mig",
+                name="DE",
+                role="exit",
+                public_ip="95.1.2.3",
+                ip_spki_pin="1izbouYFUe59kEPC_kn6rg",
+                custom_dot_port=8853,
+            )
+            u = db1.create_user(username="  Mama ", access_code="k7m9-p4x2-v8n3", note="Мама")
+            self.assertEqual(u["username"], "mama")
+            self.assertIsNotNone(db1.get_user_by_username("MAMA"))
+            self.assertTrue(u["scram_verifier"].startswith("$scram-sha256$i=100000$"))
+
+            allowed, used, _ = db1.register_or_check_device(
+                u["user_id"], "hwid-aaaa1111bbbb2222cccc3333dddd4444", "203.0.113.10", 3, "ПК • Дом (Windows 11)"
+            )
+            self.assertTrue(allowed)
+            self.assertEqual(used, 1)
+
+            # Replicate to peer and verify all new columns survive LWW merge
+            db2.merge_delta(db1.export_delta(0))
+            peer_node = db2.get_node("de-mig")
+            self.assertEqual(peer_node["ip_spki_pin"], "1izbouYFUe59kEPC_kn6rg")
+            self.assertEqual(peer_node["custom_dot_port"], 8853)
+            peer_user = db2.get_user_by_username("MaMa")
+            self.assertEqual(peer_user["scram_verifier"], u["scram_verifier"])
+            peer_devs = db2.list_user_devices(u["user_id"])
+            self.assertEqual(len(peer_devs), 1)
+            self.assertEqual(peer_devs[0]["device_name"], "ПК • Дом (Windows 11)")
+
+            # Single-device tombstone replication
+            self.assertTrue(db1.delete_user_device("MAMA", "hwid-aaaa1111bbbb2222cccc3333dddd4444"))
+            db2.merge_delta(db1.export_delta(0))
+            self.assertEqual(db2.count_active_devices(u["user_id"]), 0)
+
+    def test_scram_sha256_plus_channel_binding_port_8445_isolation_and_self_reset(self) -> None:
+        import hashlib
+        import hmac
+        from scripts.mesh.mesh_db import extract_first_pem_cert_der, normalize_access_code
+
+        cert_8445_pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBhDCCASugAwIBAgIUFjIXHhtRIiCpHBDDvbisGoVy3OgwCgYIKoZIzj0EAwIw\n"
+            "GDEWMBQGA1UEAwwNZWRnZS5pbnRlcm5hbDAeFw0yNjEyMDUyMjMxMjVaFw0yNzEy\n"
+            "MDUyMjMxMjVaMBgxFjAUBgNVBAMMDWVkZ2UuaW50ZXJuYWwwWTATBgcqhkjOPQIB\n"
+            "BggqhkjOPQMBBwNCAATZrO0vN8/F3taPPuiSdh0OqgqwHKPmmj1Q/DlNaE2H8JMV\n"
+            "X/eylbQhvKBHZ0QCe4bjfQt1XqBN7ynctb3w5iJQo1MwUTAdBgNVHQ4EFgQUhW23\n"
+            "bcNZRRqMMEt/mY7Oc7lLzZIwHwYDVR0jBBgwFoAUhW23bcNZRRqMMEt/mY7Oc7lL\n"
+            "zZIwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBvPJreZOE7ixNU\n"
+            "50asWjuh1VhLvMjzIglqtQOM7KCjZgIgfRKkRT7iqIokQmCUwKNtT63UILdtUIB3\n"
+            "ohOFktEEar4=\n"
+            "-----END CERTIFICATE-----\n"
+        )
+        cert_8443_pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            "MIIBiDCCAS+gAwIBAgIUB7xxBOHBWbLys0R6QFUlCX1oigcwCgYIKoZIzj0EAwIw\n"
+            "GjEYMBYGA1UEAwwPdnBuLmV4YW1wbGUubmV0MB4XDTI2MTIwNTIyMzE0M1oXDTI3\n"
+            "MTIwNTIyMzE0M1owGjEYMBYGA1UEAwwPdnBuLmV4YW1wbGUubmV0MFkwEwYHKoZI\n"
+            "zj0CAQYIKoZIzj0DAQcDQgAES0kL+NMtSyxIRzPXA1k/OMlrRCx9GQkLiVrKvr/6\n"
+            "cXLRn4JZPaOVl6JywYJtTAFEY88Nn68jrRJiUta2aPSnDKNTMFEwHQYDVR0OBBYE\n"
+            "FM+bx1oVfPa7r8icYY52pgoiT/j5MB8GA1UdIwQYMBaAFM+bx1oVfPa7r8icYY52\n"
+            "pgoiT/j5MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgcr2fpmMU\n"
+            "6dU/24ME1hJM3ZGPCb7mtLEBnHyaBhWRifsCIFhXV5Ht2HYQsYvYHjVLge9L7ZR2\n"
+            "acOfQ1cmBdOU/5g1\n"
+            "-----END CERTIFICATE-----\n"
+        )
+        der_8445 = extract_first_pem_cert_der(cert_8445_pem)
+        der_8443 = extract_first_pem_cert_der(cert_8443_pem)
+
+        db = MeshDB(self.tmpdir / "scram.db")
+        srv = MeshAPIServer(
+            db,
+            "de-scram",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            tls_cert_der_by_port={"8445": der_8445, "8443": der_8443},
+            admin_fail_delay_sec=0.0,
+        )
+        srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}"
+            db.upsert_node(
+                node_id="de-scram",
+                name="Германия",
+                role="exit",
+                public_ip="185.20.30.40",
+                base_domain="vpn.example.net",
+                dns_domain="dns.vpn.example.net",
+                ip_spki_pin="1izbouYFUe59kEPC_kn6rg",
+            )
+            user = db.create_user(username="mama", access_code="k7m9-p4x2-v8n3", max_devices=2)
+
+            def do_scram_login(
+                uname: str,
+                raw_code: str,
+                client_seen_der: bytes,
+                tls_port_hdr: str,
+                hwid: str,
+                client_ip: str = "198.51.100.7",
+                reset_devices: bool = False,
+            ) -> tuple[int, dict]:
+                c_nonce = "clientNonceAbc123456"
+                c_bare = f"n={uname.strip().lower()},r={c_nonce}"
+                c_first = f"p=tls-server-end-point,,{c_bare}"
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Real-IP": client_ip,
+                    "X-Combain-Tls-Port": tls_port_hdr,
+                }
+                st1, _, b1 = _http_request(
+                    f"{base}/api/v1/client/login",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"mode": "scram_init", "username": uname, "client_first_message": c_first}).encode(),
+                )
+                if st1 != 200:
+                    return st1, json.loads(b1)
+                r1 = json.loads(b1)
+                s_first = r1["server_first_message"]
+                attrs = dict(part.split("=", 1) for part in s_first.split(","))
+                salt = base64.b64decode(attrs["s"])
+                iters = int(attrs["i"])
+                comb_nonce = attrs["r"]
+
+                cbind = b"p=tls-server-end-point,," + hashlib.sha256(client_seen_der).digest()
+                c_no_proof = f"c={base64.b64encode(cbind).decode()},r={comb_nonce}"
+                auth_msg = f"{c_bare},{s_first},{c_no_proof}".encode("utf-8")
+
+                salted_pw = hashlib.pbkdf2_hmac(
+                    "sha256", normalize_access_code(raw_code).encode("utf-8"), salt, iters, 32
+                )
+                c_key = hmac.new(salted_pw, b"Client Key", hashlib.sha256).digest()
+                st_key = hashlib.sha256(c_key).digest()
+                c_sig = hmac.new(st_key, auth_msg, hashlib.sha256).digest()
+                c_proof = bytes(a ^ b for a, b in zip(c_key, c_sig))
+                srv_key = hmac.new(salted_pw, b"Server Key", hashlib.sha256).digest()
+                exp_srv_sig = base64.b64encode(hmac.new(srv_key, auth_msg, hashlib.sha256).digest()).decode()
+
+                c_final = f"{c_no_proof},p={base64.b64encode(c_proof).decode()}"
+                st2, _, b2 = _http_request(
+                    f"{base}/api/v1/client/login",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "mode": "scram_final",
+                            "scram_session_id": r1["scram_session_id"],
+                            "client_final_message": c_final,
+                            "hwid": hwid,
+                            "device_name": "ПК • Мама (Windows 11)",
+                            "reset_devices": reset_devices,
+                        }
+                    ).encode(),
+                )
+                r2 = json.loads(b2)
+                if st2 == 200:
+                    self.assertEqual(r2["server_final_message"], f"v={exp_srv_sig}")
+                return st2, r2
+
+            # 1. Valid bare-IP SCRAM login on port 8445 with uppercase+spaces code
+            st, resp = do_scram_login("MAMA", "K7M9 P4X2 V8N3", der_8445, "8445", "hwid-dev1")
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["sub_token"], user["sub_token"])
+            self.assertEqual(resp["bootstrap"]["account"]["used_devices"], 1)
+            devs = db.list_user_devices(user["user_id"])
+            self.assertEqual(devs[0]["last_ip"], "198.51.100.7")
+            self.assertEqual(devs[0]["device_name"], "ПК • Мама (Windows 11)")
+
+            # 2. Port 8445 blocks everything except POST /api/v1/client/login
+            for blocked_path in (
+                f"/api/v1/client/bootstrap?token={user['sub_token']}",
+                f"/u-json/{user['sub_token']}",
+                "/go",
+                "/mesh/health",
+            ):
+                c_blk, _, _ = _http_request(
+                    f"{base}{blocked_path}",
+                    headers={"X-Combain-Tls-Port": "8445", "X-Real-IP": "198.51.100.7"},
+                )
+                self.assertEqual(c_blk, 404)
+
+            # 3. Active MITM (client bound to 8443 cert while hitting 8445) -> 401 rejected!
+            st_mitm, r_mitm = do_scram_login("mama", "k7m9-p4x2-v8n3", der_8443, "8445", "hwid-dev2")
+            self.assertEqual(st_mitm, 401)
+            self.assertEqual(r_mitm["error"], "invalid_credentials")
+
+            # 4. Non-existent user returns identical error (anti-enumeration)
+            st_ghost, r_ghost = do_scram_login("ghost_nobody", "k7m9-p4x2-v8n3", der_8445, "8445", "hwid-dev2")
+            self.assertEqual(st_ghost, 401)
+            self.assertEqual(r_ghost["error"], "invalid_credentials")
+
+            # 5. Token login fills 2nd device slot, 3rd triggers limit + 7-day self-reset + cooldown
+            st_tok, _, r_tok = _http_request(
+                f"{base}/api/v1/client/login",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Real-IP": "198.51.100.8", "X-Combain-Tls-Port": "8443"},
+                body=json.dumps({"mode": "token", "sub_token": user["sub_token"], "hwid": "hwid-dev2"}).encode(),
+            )
+            self.assertEqual(st_tok, 200)
+            self.assertEqual(json.loads(r_tok)["bootstrap"]["account"]["used_devices"], 2)
+
+            # 3rd device hits limit and reports can_self_reset_devices=True
+            st_lim, r_lim = do_scram_login("mama", "k7m9-p4x2-v8n3", der_8443, "8443", "hwid-dev3")
+            self.assertEqual(st_lim, 403)
+            self.assertEqual(r_lim["error"], "device_limit_exceeded")
+            self.assertTrue(r_lim["can_self_reset_devices"])
+
+            # Self-reset succeeds once
+            st_rst, r_rst = do_scram_login(
+                "mama", "k7m9-p4x2-v8n3", der_8443, "8443", "hwid-dev3", reset_devices=True
+            )
+            self.assertEqual(st_rst, 200)
+            self.assertEqual(r_rst["bootstrap"]["account"]["used_devices"], 1)
+            self.assertFalse(r_rst["bootstrap"]["account"]["can_self_reset_devices"])
+
+            # Immediate 2nd self-reset within 7 days is rejected with 429 self_reset_cooldown
+            st_cd, r_cd = do_scram_login(
+                "mama", "k7m9-p4x2-v8n3", der_8443, "8443", "hwid-dev4", reset_devices=True
+            )
+            self.assertEqual(st_cd, 429)
+            self.assertEqual(r_cd["error"], "self_reset_cooldown")
+
+            # 6. IPv6 /64 prefix rate-limiting stops rotated /128 brute-force from same /64
+            for idx in range(10):
+                do_scram_login(
+                    f"rand_{idx}",
+                    "w9w9-w9w9-w9w9",
+                    der_8445,
+                    "8445",
+                    "hwid-bf",
+                    client_ip=f"2001:db8:abcd:1234::{idx + 1}",
+                )
+            st_rl, r_rl = do_scram_login(
+                "mama",
+                "k7m9-p4x2-v8n3",
+                der_8445,
+                "8445",
+                "hwid-bf",
+                client_ip="2001:db8:abcd:1234::9999",
+            )
+            self.assertEqual(st_rl, 429)
+            self.assertEqual(r_rl["error"], "rate_limited")
+        finally:
+            srv.stop()
+            db.close()
+
+    def test_extended_bootstrap_ru_relay_dns_capable_mobileconfig_and_go_page(self) -> None:
+        import plistlib
+
+        state_dir = self.tmpdir / "srv_state"
+        (state_dir / "clients").mkdir(parents=True, exist_ok=True)
+        (state_dir / "state.env").write_text(
+            'BASE_DOMAIN="ru.example.net"\n'
+            'SERVER_IP="185.10.10.1"\n'
+            'AGH_CUSTOM_DOT_PORT="8853"\n'
+            'MTPROTO_PORT="18445"\n'
+            'MTPROTO_SECRET="ee0123456789abcdef0123456789abcdef"\n'
+            'SOCKS5_PORT="10808"\n'
+            'SOCKS5_USER="tguser"\n'
+            'SOCKS5_PASS="s3cr3tPass"\n',
+            encoding="utf-8",
+        )
+        (state_dir / "clients" / "awg_default.vpn").write_text("vpn://test-awg-bundle", encoding="utf-8")
+
+        db = MeshDB(state_dir / "mesh.db")
+        srv = MeshAPIServer(
+            db,
+            "ru-1",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=state_dir,
+        )
+        srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}"
+            db.upsert_node(
+                node_id="ru-1",
+                name="Москва Relay",
+                role="ru_relay",
+                country_code="RU",
+                public_ip="185.10.10.1",
+                base_domain="ru.example.net",
+                dns_domain="dns.ru.example.net",
+                ip_spki_pin="1izbouYFUe59kEPC_kn6rg",
+            )
+            db.upsert_node(
+                node_id="de-1",
+                name="Германия",
+                role="exit",
+                country_code="DE",
+                public_ip="95.30.30.3",
+                public_ipv6="2a01:4f8::1",
+                base_domain="de.example.net",
+                dns_domain="dns.de.example.net",
+                ip_spki_pin="1izbouYFUe59kEPC_kn6rg",
+                custom_dot_port=9853,
+                status="online",
+            )
+            user = db.create_user(username="pavel", access_code="k7m9-p4x2-v8n3")
+
+            # Without mesh_cascade_target.json, ru-1 must have dns_capable=False while de-1 has True
+            st, _, raw = _http_request(
+                f"{base}/api/v1/client/bootstrap",
+                headers={"X-Sub-Token": user["sub_token"]},
+            )
+            self.assertEqual(st, 200)
+            boot = json.loads(raw)
+            by_id = {n["node_id"]: n for n in boot["smart_dns"]}
+            self.assertTrue(by_id["de-1"]["dns_capable"])
+            self.assertEqual(by_id["de-1"]["dot_hostname"], "dns.de.example.net")
+            self.assertEqual(by_id["de-1"]["custom_dot_port"], 9853)
+            self.assertFalse(by_id["ru-1"]["dns_capable"])
+            self.assertIn("https://de.example.net", boot["mirrors"])
+            self.assertTrue(any(isinstance(m, dict) and m.get("spki_pin") == "1izbouYFUe59kEPC_kn6rg" for m in boot["mirrors"]))
+            self.assertEqual(boot["awg_vpn_uri"], "vpn://test-awg-bundle")
+            self.assertIn("mtproto_url", boot["telegram"])
+            self.assertIn("socks5_url", boot["telegram"])
+
+            # Enable cascade -> ru-1 becomes dns_capable=True
+            (state_dir / "mesh_cascade_target.json").write_text(
+                json.dumps({"cascade_exit": {"node_id": "de-1", "mesh_ip": "10.99.0.2"}}),
+                encoding="utf-8",
+            )
+            _, _, raw2 = _http_request(
+                f"{base}/api/v1/client/bootstrap",
+                headers={"X-Sub-Token": user["sub_token"]},
+            )
+            boot2 = json.loads(raw2)
+            self.assertTrue({n["node_id"]: n for n in boot2["smart_dns"]}["ru-1"]["dns_capable"])
+
+            # Fetch .mobileconfig using the 5-minute HMAC ticket from bootstrap
+            mcfg_qs = urllib.parse.urlsplit(boot2["ios_mobileconfig_url"]).query
+            mc_code, mc_hdrs, mc_bytes = _http_request(f"{base}/api/v1/client/apple-doh.mobileconfig?{mcfg_qs}")
+            self.assertEqual(mc_code, 200)
+            self.assertIn("application/x-apple-aspen-config", mc_hdrs.get("Content-Type", ""))
+            plist = plistlib.loads(mc_bytes)
+            self.assertFalse(plist["PayloadRemovalDisallowed"])
+            dns_payload = plist["PayloadContent"][0]
+            self.assertEqual(dns_payload["PayloadType"], "com.apple.dnsSettings.managed")
+            self.assertFalse(dns_payload["ProhibitDisablement"])
+            self.assertEqual(dns_payload["DNSSettings"]["ServerURL"], "https://dns.de.example.net/dns-query")
+            bypass_domains = dns_payload["OnDemandRules"][0]["ActionParameters"][0]["Domains"]
+            self.assertIn("captive.apple.com", bypass_domains)
+            self.assertIn("local", bypass_domains)
+
+            # Invalid mobileconfig ticket -> 401
+            bad_mc, _, _ = _http_request(f"{base}/api/v1/client/apple-doh.mobileconfig?ticket=bad.sig")
+            self.assertEqual(bad_mc, 401)
+
+            # Subscription User-Agent device_name inference
+            sub_st, _, _ = _http_request(
+                f"{base}/u-json/{user['sub_token']}",
+                headers={"X-HWID": "phone-hwid-01", "User-Agent": "v2RayTun/3.12 (Android 14; Pixel 8)"},
+            )
+            self.assertEqual(sub_st, 200)
+            self.assertEqual(db.list_user_devices(user["user_id"])[0]["device_name"], "Android • v2RayTun")
+
+            # /go page serves CSP nonce + no-referrer
+            go_st, go_hdrs, go_body = _http_request(f"{base}/go")
+            self.assertEqual(go_st, 200)
+            self.assertEqual(go_hdrs.get("Referrer-Policy"), "no-referrer")
+            self.assertIn("script-src 'nonce-", go_hdrs.get("Content-Security-Policy", ""))
+            self.assertNotIn(b"__CSP_NONCE__", go_body)
+        finally:
+            srv.stop()
+            db.close()
+
+    def test_web_admin_auth_csrf_crud_and_cli_rotate_delete_device(self) -> None:
+        db_path = self.tmpdir / "adm.db"
+        db = MeshDB(db_path)
+        db.upsert_node(
+            node_id="de-adm",
+            name="DE-1",
+            role="exit",
+            country_code="DE",
+            public_ip="95.30.30.3",
+            base_domain="de.example.net",
+        )
+        srv = MeshAPIServer(
+            db,
+            "de-adm",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            users_admin_path="usr-secret-panel",
+            admin_username="rootadmin",
+            admin_password="SuperStrongAdminPassword!",
+            admin_fail_delay_sec=0.0,
+        )
+        srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}/usr-secret-panel"
+
+            # 1. HTML page has strict CSP nonce and zero innerHTML usage
+            st_html, hdr_html, raw_html = _http_request(f"{base}/")
+            self.assertEqual(st_html, 200)
+            self.assertEqual(hdr_html.get("Referrer-Policy"), "no-referrer")
+            self.assertIn("script-src 'nonce-", hdr_html.get("Content-Security-Policy", ""))
+            self.assertNotIn(b"innerHTML", raw_html)
+
+            # 2. Unauthenticated overview -> 401
+            st_unauth, _, _ = _http_request(f"{base}/api/overview")
+            self.assertEqual(st_unauth, 401)
+
+            # 3. Login over simulated HTTPS sets __Host-combain_adm cookie
+            st_login, hdr_login, raw_login = _http_request(
+                f"{base}/api/login",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+                body=json.dumps({"username": "rootadmin", "password": "SuperStrongAdminPassword!"}).encode(),
+            )
+            self.assertEqual(st_login, 200)
+            set_cookie = hdr_login.get("Set-Cookie", "")
+            self.assertTrue(set_cookie.startswith("__Host-combain_adm="))
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Strict", set_cookie)
+            cookie_pair = set_cookie.split(";", 1)[0]
+            csrf_token = json.loads(raw_login)["csrf_token"]
+
+            # 4. State-changing POST without X-CSRF-Token -> 403 csrf_invalid
+            st_csrf, _, raw_csrf = _http_request(
+                f"{base}/api/users",
+                method="POST",
+                headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+                body=json.dumps({"username": "alex"}).encode(),
+            )
+            self.assertEqual(st_csrf, 403)
+            self.assertEqual(json.loads(raw_csrf)["error"], "csrf_invalid")
+
+            # 5. Create user via Admin API + verify zero password hash leak
+            adm_hdrs = {
+                "Content-Type": "application/json",
+                "Cookie": cookie_pair,
+                "X-CSRF-Token": csrf_token,
+            }
+            st_create, _, raw_create = _http_request(
+                f"{base}/api/users",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps({"username": "mama", "max_devices": 3, "days": 30, "note": "Мама"}).encode(),
+            )
+            self.assertEqual(st_create, 200)
+            created_user = json.loads(raw_create)["user"]
+            self.assertEqual(created_user["username"], "mama")
+            self.assertNotIn("scram_verifier", created_user)
+            self.assertIn("comb://mama:", created_user["comb_cred_uri"])
+            self.assertIn("comb://tok:", created_user["comb_token_uri"])
+
+            # Duplicate username (case-insensitive) via Admin API -> 409 user_exists
+            st_dup, _, raw_dup = _http_request(
+                f"{base}/api/users",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps({"username": "MAMA", "max_devices": 3}).encode(),
+            )
+            self.assertEqual(st_dup, 409)
+            self.assertEqual(json.loads(raw_dup)["error"], "user_exists")
+
+            # Bind a device and test rotate + delete via Admin API
+            db.register_or_check_device(created_user["user_id"], "hwid-test-99", "203.0.113.5", 3, "ПК")
+            st_rot, _, raw_rot = _http_request(
+                f"{base}/api/users/action",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps({"username": "mama", "action": "rotate"}).encode(),
+            )
+            self.assertEqual(st_rot, 200)
+            rot_data = json.loads(raw_rot)
+            self.assertEqual(rot_data["devices_reset"], 1)
+            self.assertNotEqual(rot_data["user"]["comb_token_uri"], created_user["comb_token_uri"])
+
+            # Also verify CLI user-rotate and user-delete-device
+            db.register_or_check_device(created_user["user_id"], "hwid-cli-01", "203.0.113.9", 3, "iPhone")
+            buf_del = io.StringIO()
+            with redirect_stdout(buf_del):
+                rc_del = combain_mesh.main(
+                    ["--db", str(db_path), "--json", "user-delete-device", "--username", "mama", "--hwid", "hwid-cli-01", "--no-sync"]
+                )
+            self.assertEqual(rc_del, 0)
+            self.assertTrue(json.loads(buf_del.getvalue())["deleted"])
+
+            buf_rot = io.StringIO()
+            with redirect_stdout(buf_rot):
+                rc_rot = combain_mesh.main(
+                    ["--db", str(db_path), "--json", "user-rotate", "--username", "mama", "--no-sync"]
+                )
+            self.assertEqual(rc_rot, 0)
+            cli_rot = json.loads(buf_rot.getvalue())
+            self.assertIn("comb://mama:", cli_rot["comb_uri"])
+            self.assertEqual(len(cli_rot["access_code"]), 14)
+
+            # Verify HTTP/1.1 Transfer-Encoding: chunked POST login (valid, oversized 413, malformed 400)
+            import http.client
+
+            fresh_u = db.get_user_by_username("mama")
+            payload_bytes = json.dumps(
+                {"mode": "token", "sub_token": fresh_u["sub_token"], "hwid": "hwid-chunked-1"}
+            ).encode("utf-8")
+            mid = len(payload_bytes) // 2
+            p1, p2 = payload_bytes[:mid], payload_bytes[mid:]
+            chunked_wire = (
+                f"{len(p1):x}\r\n".encode("ascii")
+                + p1
+                + b"\r\n"
+                + f"{len(p2):x}\r\n".encode("ascii")
+                + p2
+                + b"\r\n0\r\n\r\n"
+            )
+
+            hc = http.client.HTTPConnection("127.0.0.1", srv.actual_port, timeout=5)
+            hc.putrequest("POST", "/api/v1/client/login")
+            hc.putheader("Transfer-Encoding", "chunked")
+            hc.putheader("Content-Type", "application/json")
+            hc.endheaders()
+            hc.send(chunked_wire)
+            resp_ch = hc.getresponse()
+            body_ch = json.loads(resp_ch.read())
+            hc.close()
+            self.assertEqual(resp_ch.status, 200)
+            self.assertTrue(body_ch["ok"])
+
+            # Oversized chunk (> 64 KB) -> 413 payload_too_large
+            hc_big = http.client.HTTPConnection("127.0.0.1", srv.actual_port, timeout=5)
+            hc_big.putrequest("POST", "/api/v1/client/login")
+            hc_big.putheader("Transfer-Encoding", "chunked")
+            hc_big.endheaders()
+            hc_big.send(b"20000\r\n")
+            resp_big = hc_big.getresponse()
+            body_big = json.loads(resp_big.read())
+            hc_big.close()
+            self.assertEqual(resp_big.status, 413)
+            self.assertEqual(body_big["error"], "payload_too_large")
+
+            # Malformed chunk hex -> 400 malformed_chunked_body
+            hc_bad = http.client.HTTPConnection("127.0.0.1", srv.actual_port, timeout=5)
+            hc_bad.putrequest("POST", "/api/v1/client/login")
+            hc_bad.putheader("Transfer-Encoding", "chunked")
+            hc_bad.endheaders()
+            hc_bad.send(b"ZZZZ\r\n")
+            resp_bad = hc_bad.getresponse()
+            body_bad = json.loads(resp_bad.read())
+            hc_bad.close()
+            self.assertEqual(resp_bad.status, 400)
+            self.assertEqual(body_bad["error"], "malformed_chunked_body")
+        finally:
+            srv.stop()
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -129,9 +129,32 @@ EOF
     log_ok "Интерфейс ${MESH_IFACE} поднят (${wg_ip}/24, порт ${wg_port}/udp)."
 }
 
+# Идемпотентное добавление WireGuard-пира в wg-mesh0.conf и применение на лету
+_mesh_wg_add_peer() {
+    local p_wg_pub="$1"
+    local p_mesh_ip="$2"
+    local p_endpoint="$3"
+    [[ -z "$p_wg_pub" || -z "$p_mesh_ip" || -z "$p_endpoint" ]] && return 0
+
+    if [[ -f "$MESH_WG_CONF" ]] && ! grep -qF "$p_wg_pub" "$MESH_WG_CONF"; then
+        cat >> "$MESH_WG_CONF" <<EOF
+
+[Peer]
+PublicKey = ${p_wg_pub}
+Endpoint = ${p_endpoint}
+AllowedIPs = ${p_mesh_ip}/32
+PersistentKeepalive = 25
+EOF
+    fi
+    wg set "$MESH_IFACE" peer "$p_wg_pub" allowed-ips "${p_mesh_ip}/32" endpoint "$p_endpoint" persistent-keepalive 25 2>/dev/null || {
+        wg-quick down "$MESH_IFACE" >/dev/null 2>&1 || true
+        wg-quick up "$MESH_IFACE" >/dev/null 2>&1 || true
+    }
+}
+
 # Установка и запуск systemd-сервиса combain-mesh.service + перезагрузка Nginx
 _mesh_install_systemd() {
-    state_load_silent
+    state_ensure_runtime_defaults
     local tpl="${PROJECT_ROOT}/templates/combain-mesh.service.tpl"
     if [[ ! -f "$tpl" ]]; then
         log_err "Шаблон systemd не найден: ${tpl}"
@@ -144,16 +167,146 @@ _mesh_install_systemd() {
     chmod 644 "$MESH_SERVICE_PATH"
 
     systemctl daemon-reload
-    systemctl enable --now combain-mesh.service
-    log_ok "Сервис combain-mesh.service установлен и запущен (порт ${MESH_API_PORT})."
+    systemctl enable combain-mesh.service >/dev/null 2>&1 || true
+    systemctl restart combain-mesh.service
+    log_ok "Сервис combain-mesh.service установлен и активен (порт 127.0.0.1:${MESH_API_PORT})."
 
-    # Обновляем конфигурацию Nginx для маршрутов /api/v1/client/bootstrap, /u/, /u-json/
-    if declare -f _render_nginx_conf >/dev/null 2>&1; then
+    # Обновляем конфигурацию Nginx для маршрутов /api/v1/client/*, /go, /${USERS_ADMIN_PATH}/, /u/, /u-json/
+    if declare -f _render_nginx_conf >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
         _render_nginx_conf
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^combain-nginx$'; then
             docker exec combain-nginx nginx -s reload >/dev/null 2>&1 || docker restart combain-nginx >/dev/null 2>&1 || true
-            log_ok "Nginx перезагружен с маршрутами Combain-Mesh."
+            log_ok "Nginx перезагружен с маршрутами API и Веб-админки пользователей."
         fi
+    fi
+}
+
+# Формирует дополнительные флаги возможностей ноды (--ip-spki-pin, --custom-dot-port) с проверкой поддержки в CLI
+_mesh_build_node_extra_args() {
+    local py_bin="$1"
+    _MESH_EXTRA_ARGS=()
+    local help_txt=""
+    help_txt="$(python3 "$py_bin" init-node --help 2>&1 || true)"
+
+    if [[ -n "${IP_AUTH_SPKI_PIN:-}" ]] && grep -q -- '--ip-spki-pin' <<< "$help_txt"; then
+        _MESH_EXTRA_ARGS+=(--ip-spki-pin "${IP_AUTH_SPKI_PIN}")
+    fi
+    if [[ -n "${AGH_CUSTOM_DOT_PORT:-}" && "${AGH_CUSTOM_DOT_PORT}" =~ ^[0-9]+$ ]] && grep -q -- '--custom-dot-port' <<< "$help_txt"; then
+        _MESH_EXTRA_ARGS+=(--custom-dot-port "${AGH_CUSTOM_DOT_PORT}")
+    fi
+}
+
+# Автоматический неинтерактивный подъем локальной БД пользователей и API на одиночном сервере (и при comb update)
+mod_mesh_ensure_standalone_ready() {
+    state_ensure_runtime_defaults
+    _mesh_require_cli || return 1
+    _mesh_ensure_dirs
+
+    if declare -f _ensure_ip_auth_cert >/dev/null 2>&1; then
+        _ensure_ip_auth_cert
+    fi
+
+    [[ -z "${MESH_SECRET:-}" ]]    && state_set "MESH_SECRET" "$(gen_random_str 32)"
+    [[ -z "${MESH_API_PORT:-}" ]]  && state_set "MESH_API_PORT" "22777"
+    [[ -z "${MESH_WG_PORT:-}" ]]   && state_set "MESH_WG_PORT" "51829"
+    [[ -z "${MESH_WG_SUBNET:-}" ]] && state_set "MESH_WG_SUBNET" "10.99.0.0/24"
+
+    local node_name="${MESH_NODE_NAME:-}"
+    if [[ -z "$node_name" ]]; then
+        node_name="$(hostname -s 2>/dev/null || echo 'node-1')"
+        state_set "MESH_NODE_NAME" "$node_name"
+    fi
+
+    local pub_ip="${SERVER_IP:-}"
+    if [[ -z "$pub_ip" ]] && declare -f detect_server_ip >/dev/null 2>&1; then
+        pub_ip="$(detect_server_ip 2>/dev/null || true)"
+        [[ -n "$pub_ip" ]] && state_set "SERVER_IP" "$pub_ip"
+    fi
+
+    # Закрываем внутренний порт API 22777 снаружи (доступен только на lo и wg-mesh0)
+    _mesh_apply_firewall
+
+    # Передаем mesh_ip только если приватный интерфейс wg-mesh0 реально поднят в ядре,
+    # иначе оставляем пустым, чтобы демон слушал строго 127.0.0.1:22777 без ошибки bind
+    local effective_mesh_ip=""
+    if [[ "${MESH_ENABLED:-0}" == "1" ]] && ip link show "$MESH_IFACE" >/dev/null 2>&1; then
+        effective_mesh_ip="${MESH_WG_IP:-10.99.0.1}"
+    fi
+
+    local role_arg="${MESH_ROLE:-}"
+    if [[ -z "$role_arg" ]]; then
+        if [[ "${SERVER_COUNTRY:-}" == "RU" ]]; then
+            role_arg="ru_relay"
+        elif [[ -n "${SERVER_COUNTRY:-}" ]]; then
+            role_arg="exit"
+        else
+            role_arg="auto"
+        fi
+    fi
+
+    local py_bin wg_pub=""
+    py_bin="$(_mesh_py_bin)"
+    [[ -f "${STATE_DIR}/mesh/wg_public.key" ]] && wg_pub="$(tr -d ' \n\r' < "${STATE_DIR}/mesh/wg_public.key")"
+
+    local init_args=(
+        init-node
+        --state-dir "${STATE_DIR}"
+        --name "${node_name}"
+        --role "${role_arg}"
+        --public-ip "${pub_ip}"
+        --mesh-ip "${effective_mesh_ip}"
+        --wg-port "${MESH_WG_PORT:-51829}"
+    )
+    [[ -n "$wg_pub" ]] && init_args+=(--wg-pubkey "$wg_pub")
+    [[ -n "${SERVER_IPV6:-}" ]] && init_args+=(--public-ipv6 "${SERVER_IPV6}")
+    [[ -n "${SERVER_COUNTRY:-}" ]] && init_args+=(--country "${SERVER_COUNTRY}")
+    [[ -n "${BASE_DOMAIN:-}" ]] && init_args+=(--base-domain "${BASE_DOMAIN}")
+    [[ -n "${DNS_DOMAIN:-}" ]]  && init_args+=(--dns-domain "${DNS_DOMAIN}")
+    [[ -n "${XHTTP_YA_PATH:-}" ]] && init_args+=(--xhttp-path "${XHTTP_YA_PATH}")
+    [[ -n "${WS_YA_PATH:-}" ]]    && init_args+=(--ws-path "${WS_YA_PATH}")
+    [[ -n "${REALITY_PUBLIC_KEY:-}" ]] && init_args+=(--vless-pub-key "${REALITY_PUBLIC_KEY}")
+    [[ -n "${AWG_PORT:-}" && "${AWG_PORT}" =~ ^[0-9]+$ ]] && init_args+=(--awg-port "${AWG_PORT}")
+
+    _mesh_build_node_extra_args "$py_bin"
+    [[ "${#_MESH_EXTRA_ARGS[@]}" -gt 0 ]] && init_args+=("${_MESH_EXTRA_ARGS[@]}")
+
+    local init_json resolved_role
+    init_json="$(MESH_SECRET="${MESH_SECRET}" MESH_API_PORT="${MESH_API_PORT:-22777}" python3 "$py_bin" "${init_args[@]}" --json)"
+    resolved_role="$(python3 -c "import json,sys; print(json.loads(sys.argv[1]).get('role','exit'))" "$init_json" 2>/dev/null || echo "exit")"
+    state_set "MESH_ROLE" "$resolved_role"
+
+    _mesh_install_systemd
+
+    # На чистом сервере без единого пользователя автоматически создаем стартовый профиль owner
+    local users_cnt="0"
+    users_cnt="$(python3 - "$py_bin" "${STATE_DIR}" <<'PYEOF' 2>/dev/null || echo "0"
+import json, subprocess, sys
+res = subprocess.run([sys.executable, sys.argv[1], "user-list", "--state-dir", sys.argv[2], "--json"], capture_output=True, text=True)
+if res.returncode == 0 and res.stdout.strip():
+    data = json.loads(res.stdout)
+    print(len(data) if isinstance(data, list) else 0)
+else:
+    print(0)
+PYEOF
+)"
+    if [[ "$users_cnt" == "0" ]]; then
+        local card_out=""
+        card_out="$(MESH_SECRET="${MESH_SECRET}" python3 "$py_bin" user-add \
+            --state-dir "${STATE_DIR}" \
+            --username "owner" \
+            --max-devices 5 \
+            --days 0 \
+            --note "Владелец сервера (автопрофиль)" 2>/dev/null || true)"
+        if [[ -n "$card_out" ]]; then
+            umask 077
+            printf '%s\n' "$card_out" > "${STATE_DIR}/owner_access_card.txt"
+            chmod 600 "${STATE_DIR}/owner_access_card.txt"
+            log_ok "Создан стартовый профиль пользователя 'owner' (карточка сохранена в ${STATE_DIR}/owner_access_card.txt)."
+        fi
+    fi
+
+    if [[ "${MESH_ENABLED:-0}" == "1" ]]; then
+        MESH_SECRET="${MESH_SECRET}" python3 "$py_bin" sync-now --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
     fi
 }
 
@@ -251,7 +404,7 @@ mod_mesh_init_node() {
 
     local py_bin wg_pub=""
     py_bin="$(_mesh_py_bin)"
-    [[ -f "${MESH_WG_DIR}/public.key" ]] && wg_pub="$(tr -d ' \n\r' < "${MESH_WG_DIR}/public.key")"
+    [[ -f "${STATE_DIR}/mesh/wg_public.key" ]] && wg_pub="$(tr -d ' \n\r' < "${STATE_DIR}/mesh/wg_public.key")"
     local init_args=(
         init-node
         --state-dir "${STATE_DIR}"
@@ -270,6 +423,8 @@ mod_mesh_init_node() {
     [[ -n "${WS_YA_PATH:-}" ]]    && init_args+=(--ws-path "${WS_YA_PATH}")
     [[ -n "${REALITY_PUBLIC_KEY:-}" ]] && init_args+=(--vless-pub-key "${REALITY_PUBLIC_KEY}")
     [[ -n "${AWG_PORT:-}" ]]      && init_args+=(--awg-port "${AWG_PORT}")
+    _mesh_build_node_extra_args "$py_bin"
+    [[ "${#_MESH_EXTRA_ARGS[@]}" -gt 0 ]] && init_args+=("${_MESH_EXTRA_ARGS[@]}")
 
     local init_json
     init_json="$(python3 "$py_bin" "${init_args[@]}" --json)"
@@ -353,48 +508,65 @@ EOF
     log_ok "Нода '${p_name:-$p_mesh_ip}' (${p_mesh_ip}) подключена! Не забудьте выполнить Join Peer на второй ноде, указав карточку этой ноды."
 }
 
-# 3. Подменю управления пользователями и подписками
-mod_mesh_users_menu() {
-    state_load_silent
-    _mesh_require_cli || return 1
-    local py_bin
-    py_bin="$(_mesh_py_bin)"
+# Интерактивный выбор пользователя по номеру из списка или по имени (записывает результат в _PICKED_USERNAME)
+_mesh_pick_user_interactive() {
+    local prompt_label="${1:-Выберите пользователя}"
+    local py_bin="$2"
+    _PICKED_USERNAME=""
 
-    while true; do
-        echo ""
-        echo -e "${BOLD}--- Управление пользователями Combain-Mesh ---${NC}"
-        echo " 1) Создать пользователя (лимит устройств + срок действия -> персональные ссылки)"
-        echo " 2) Список пользователей и статус подписок"
-        echo " 3) Продлить срок действия пользователя"
-        echo " 4) Сбросить привязанные устройства (HWID)"
-        echo " 5) Отключить пользователя (disable)"
-        echo " 6) Включить пользователя (enable)"
-        echo " 0) Назад"
-        read -rp "Выберите действие [0-6]: " u_choice
+    local -a unames=()
+    local list_json=""
+    list_json="$(python3 "$py_bin" user-list --state-dir "${STATE_DIR}" --json 2>/dev/null || echo '[]')"
 
-        case "$u_choice" in
-            1)
-                local uname max_dev days note out token
-                read -rp "Имя пользователя (латиница, напр. mama, alex): " uname
-                if [[ -z "$uname" ]]; then
-                    log_warn "Имя пользователя не может быть пустым."
-                    continue
-                fi
-                read -rp "Максимум устройств (HWID) [3]: " max_dev
-                max_dev="${max_dev:-3}"
-                read -rp "Срок действия в днях (0 = бессрочно) [30]: " days
-                days="${days:-30}"
-                read -rp "Заметка (опционально, напр. телефон + ноутбук): " note
+    local formatted=""
+    formatted="$(python3 - "$list_json" <<'PYEOF' 2>/dev/null || true
+import json, sys, time
+users = json.loads(sys.argv[1] or "[]")
+for idx, u in enumerate(users, 1):
+    st = "активен" if u.get("enabled") else "выключен"
+    exp = int(u.get("expires_at") or 0)
+    exp_s = "бессрочно" if exp <= 0 else time.strftime("%Y-%m-%d", time.gmtime(exp / 1000))
+    devs = f"{u.get('used_devices', 0)}/{u.get('max_devices', 0)}"
+    print(f"{u['username']}\t  {idx}) {u['username']:<16} [{st:<8}]  устройств: {devs:<6}  срок: {exp_s}")
+PYEOF
+)"
 
-                out="$(python3 "$py_bin" user-add --state-dir "${STATE_DIR}" \
-                    --username "$uname" \
-                    --max-devices "$max_dev" \
-                    --days "$days" \
-                    --note "$note")"
-                echo "$out"
+    if [[ -z "$formatted" ]]; then
+        log_warn "Список пользователей пока пуст. Сначала создайте пользователя (пункт 1)."
+        return 1
+    fi
 
-                # Пробуем извлечь sub_token из JSON/текстового вывода для удобной печати ссылок и QR
-                token="$(printf '%s' "$out" | python3 -c '
+    echo ""
+    echo "Список пользователей:"
+    local u_name u_line
+    while IFS=$'\t' read -r u_name u_line; do
+        [[ -z "$u_name" ]] && continue
+        unames+=("$u_name")
+        echo "$u_line"
+    done <<< "$formatted"
+
+    echo ""
+    local raw_sel
+    read -rp "${prompt_label} (номер 1-${#unames[@]} или логин, Enter = отмена): " raw_sel
+    raw_sel="$(printf '%s' "$raw_sel" | xargs)"
+    [[ -z "$raw_sel" ]] && return 1
+
+    if [[ "$raw_sel" =~ ^[0-9]+$ ]] && (( raw_sel >= 1 && raw_sel <= ${#unames[@]} )); then
+        _PICKED_USERNAME="${unames[$((raw_sel - 1))]}"
+    else
+        _PICKED_USERNAME="$raw_sel"
+    fi
+    return 0
+}
+
+# Печать карточки пользователя и QR после user-add / user-rotate
+_mesh_print_user_output_and_qr() {
+    local uname="$1"
+    local out="$2"
+    echo "$out"
+
+    local token=""
+    token="$(printf '%s' "$out" | python3 -c '
 import json, re, sys
 raw = sys.stdin.read()
 try:
@@ -409,49 +581,184 @@ if m:
     print(m.group(1))
 ' 2>/dev/null || true)"
 
-                if [[ -n "$token" && -n "${BASE_DOMAIN:-}" ]]; then
-                    local sub_b64="https://${BASE_DOMAIN}/u/${token}"
-                    local sub_json="https://${BASE_DOMAIN}/u-json/${token}"
-                    local boot_url="https://${BASE_DOMAIN}/api/v1/client/bootstrap"
-                    echo ""
-                    echo -e "${GREEN}=== Персональные ссылки для ${uname} ===${NC}"
-                    echo -e " Подписка Base64 (универсальная)     : ${BOLD}${sub_b64}${NC}"
-                    echo -e " Подписка JSON (v2RayTun + RU-обход) : ${BOLD}${sub_json}${NC}"
-                    echo -e " Bootstrap API (будущее приложение)  : ${BOLD}${boot_url}${NC}"
-                    echo -e " Ключ доступа (X-Sub-Token)          : ${YELLOW}${token}${NC}"
-                    echo ""
-                    print_qr_if_available "$sub_json"
+    if [[ -n "$token" && -n "${BASE_DOMAIN:-}" ]]; then
+        local sub_b64="https://${BASE_DOMAIN}/u/${token}"
+        local sub_json="https://${BASE_DOMAIN}/u-json/${token}"
+        if [[ "$out" != *"comb://"* && "$out" != *"/u-json/"* ]]; then
+            local spki_q=""
+            [[ -n "${IP_AUTH_SPKI_PIN:-}" ]] && spki_q="?s=${IP_AUTH_SPKI_PIN}"
+            echo ""
+            echo -e "${GREEN}=== Персональные ссылки для ${uname} ===${NC}"
+            echo -e " Ключ Windows (1 клик)               : ${BOLD}comb://tok:${token}@${BASE_DOMAIN}${spki_q}${NC}"
+            echo -e " Подписка JSON (v2RayTun + RU-обход) : ${BOLD}${sub_json}${NC}"
+            echo -e " Подписка Base64 (универсальная)     : ${BOLD}${sub_b64}${NC}"
+        fi
+        echo ""
+        print_qr_if_available "$sub_json"
+    fi
+}
+
+# 3. Подменю управления пользователями и подписками
+mod_mesh_users_menu() {
+    state_ensure_runtime_defaults
+    _mesh_require_cli || return 1
+    if [[ ! -f "${STATE_DIR}/mesh.db" ]] || ! systemctl is-active --quiet combain-mesh.service 2>/dev/null; then
+        mod_mesh_ensure_standalone_ready >/dev/null 2>&1 || true
+    fi
+    local py_bin
+    py_bin="$(_mesh_py_bin)"
+
+    while true; do
+        state_load_silent
+        echo ""
+        echo -e "${CYAN}====================================================================${NC}"
+        echo -e "${BOLD}   Управление пользователями Combain (Windows + Мобильные)${NC}"
+        echo -e "${CYAN}====================================================================${NC}"
+        if [[ -n "${BASE_DOMAIN:-}" && -n "${USERS_ADMIN_PATH:-}" ]]; then
+            echo -e " Веб-админка (браузер): ${GREEN}https://${BASE_DOMAIN}/${USERS_ADMIN_PATH}/${NC}"
+            echo -e " Логин / Пароль       : ${YELLOW}${PANEL_USER:-${AGH_USER:-admin}}${NC} / ${YELLOW}${PANEL_PASS:-${AGH_PASS:-см. comb info}}${NC}"
+        fi
+        echo "--------------------------------------------------------------------"
+        echo " 1) Создать пользователя (ключ comb:// для Windows + карточка ТГ + QR)"
+        echo " 2) Список пользователей и привязанных устройств"
+        echo " 3) Продлить срок действия пользователя (по номеру или логину)"
+        echo " 4) Сбросить привязанные устройства HWID (по номеру или логину)"
+        echo " 5) Перевыпустить код доступа и токен подписки (rotate)"
+        echo " 6) Отключить пользователя (disable)"
+        echo " 7) Включить пользователя (enable)"
+        echo " 0) Назад"
+        read -rp "Выберите действие [0-7]: " u_choice
+
+        case "$u_choice" in
+            1)
+                local uname max_dev days note out
+                read -rp "Имя пользователя (напр. mama, alex): " uname
+                uname="$(printf '%s' "$uname" | xargs)"
+                if [[ -z "$uname" ]]; then
+                    log_warn "Имя пользователя не может быть пустым."
+                    continue
                 fi
+                read -rp "Максимум устройств (HWID) [3]: " max_dev
+                max_dev="${max_dev:-3}"
+                read -rp "Срок действия в днях (0 = бессрочно) [0]: " days
+                days="${days:-0}"
+                read -rp "Заметка (опционально, напр. телефон + ноутбук): " note
+
+                out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-add --state-dir "${STATE_DIR}" \
+                    --username "$uname" \
+                    --max-devices "$max_dev" \
+                    --days "$days" \
+                    --note "$note")"
+                _mesh_print_user_output_and_qr "$uname" "$out"
                 ;;
             2)
                 python3 "$py_bin" user-list --state-dir "${STATE_DIR}"
                 ;;
             3)
-                local uname days
-                read -rp "Имя пользователя для продления: " uname
-                read -rp "На сколько дней продлить [30]: " days
-                days="${days:-30}"
-                [[ -n "$uname" ]] && python3 "$py_bin" user-extend --state-dir "${STATE_DIR}" --username "$uname" --days "$days"
+                local days
+                if _mesh_pick_user_interactive "Продлить пользователя" "$py_bin"; then
+                    read -rp "На сколько дней продлить [30]: " days
+                    days="${days:-30}"
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-extend --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME" --days "$days"
+                fi
                 ;;
             4)
-                local uname
-                read -rp "Имя пользователя для сброса устройств (HWID): " uname
-                [[ -n "$uname" ]] && python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$uname"
+                if _mesh_pick_user_interactive "Сбросить устройства у пользователя" "$py_bin"; then
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                fi
                 ;;
             5)
-                local uname
-                read -rp "Имя пользователя для отключения: " uname
-                [[ -n "$uname" ]] && python3 "$py_bin" user-disable --state-dir "${STATE_DIR}" --username "$uname"
+                if _mesh_pick_user_interactive "Перевыпустить код и токен для пользователя" "$py_bin"; then
+                    if python3 "$py_bin" --help 2>&1 | grep -q 'user-rotate'; then
+                        local rot_out=""
+                        rot_out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-rotate --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME")"
+                        _mesh_print_user_output_and_qr "$_PICKED_USERNAME" "$rot_out"
+                    else
+                        log_warn "Команда user-rotate не найдена в текущей ревизии combain_mesh.py; выполняю сброс устройств."
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                    fi
+                fi
                 ;;
             6)
-                local uname
-                read -rp "Имя пользователя для включения: " uname
-                [[ -n "$uname" ]] && python3 "$py_bin" user-enable --state-dir "${STATE_DIR}" --username "$uname"
+                if _mesh_pick_user_interactive "Отключить пользователя" "$py_bin"; then
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-disable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                fi
+                ;;
+            7)
+                if _mesh_pick_user_interactive "Включить пользователя" "$py_bin"; then
+                    MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-enable --state-dir "${STATE_DIR}" --username "$_PICKED_USERNAME"
+                fi
                 ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac
     done
+}
+
+# Быстрый неинтерактивный CLI: `comb users` | `comb user add <name> [max_devices] [days]` | `comb user reset <name>`
+mod_mesh_users_cli() {
+    state_ensure_runtime_defaults
+    _mesh_require_cli || return 1
+    if [[ ! -f "${STATE_DIR}/mesh.db" ]] || ! systemctl is-active --quiet combain-mesh.service 2>/dev/null; then
+        mod_mesh_ensure_standalone_ready >/dev/null 2>&1 || true
+    fi
+    local py_bin
+    py_bin="$(_mesh_py_bin)"
+    local action="${1:-}"
+    local uname="${2:-}"
+
+    if [[ -z "$action" ]]; then
+        mod_mesh_users_menu
+        return 0
+    fi
+
+    case "$action" in
+        add|create)
+            if [[ -z "$uname" ]]; then
+                echo "Использование: comb user add <имя> [макс_устройств=3] [дней=0]"
+                return 1
+            fi
+            local max_dev="${3:-3}"
+            local days="${4:-0}"
+            local out=""
+            out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-add \
+                --state-dir "${STATE_DIR}" \
+                --username "$uname" \
+                --max-devices "$max_dev" \
+                --days "$days")"
+            _mesh_print_user_output_and_qr "$uname" "$out"
+            ;;
+        list|ls)
+            python3 "$py_bin" user-list --state-dir "${STATE_DIR}"
+            ;;
+        reset|reset-devices)
+            [[ -z "$uname" ]] && { echo "Использование: comb user reset <имя>"; return 1; }
+            MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-reset-devices --state-dir "${STATE_DIR}" --username "$uname"
+            ;;
+        rotate)
+            [[ -z "$uname" ]] && { echo "Использование: comb user rotate <имя>"; return 1; }
+            local rot_out=""
+            rot_out="$(MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-rotate --state-dir "${STATE_DIR}" --username "$uname")"
+            _mesh_print_user_output_and_qr "$uname" "$rot_out"
+            ;;
+        disable|off)
+            [[ -z "$uname" ]] && { echo "Использование: comb user disable <имя>"; return 1; }
+            MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-disable --state-dir "${STATE_DIR}" --username "$uname"
+            ;;
+        enable|on)
+            [[ -z "$uname" ]] && { echo "Использование: comb user enable <имя>"; return 1; }
+            MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-enable --state-dir "${STATE_DIR}" --username "$uname"
+            ;;
+        extend)
+            [[ -z "$uname" ]] && { echo "Использование: comb user extend <имя> [дней=30]"; return 1; }
+            local days="${3:-30}"
+            MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" user-extend --state-dir "${STATE_DIR}" --username "$uname" --days "$days"
+            ;;
+        *)
+            echo "Использование: comb user [add <имя> [устр] [дней] | list | reset <имя> | rotate <имя> | extend <имя> [дней] | disable <имя> | enable <имя>]"
+            return 1
+            ;;
+    esac
 }
 
 # 4. Статус кластера, нод и WireGuard wg-mesh0
@@ -598,7 +905,7 @@ mod_mesh_join_by_invite() {
     _mesh_apply_firewall
 
     local wg_pub=""
-    [[ -f "${MESH_WG_DIR}/public.key" ]] && wg_pub="$(tr -d ' \n\r' < "${MESH_WG_DIR}/public.key")"
+    [[ -f "${STATE_DIR}/mesh/wg_public.key" ]] && wg_pub="$(tr -d ' \n\r' < "${STATE_DIR}/mesh/wg_public.key")"
     local init_args=(
         init-node
         --state-dir "${STATE_DIR}"
@@ -617,6 +924,8 @@ mod_mesh_join_by_invite() {
     [[ -n "${WS_YA_PATH:-}" ]]    && init_args+=(--ws-path "${WS_YA_PATH}")
     [[ -n "${REALITY_PUBLIC_KEY:-}" ]] && init_args+=(--vless-pub-key "${REALITY_PUBLIC_KEY}")
     [[ -n "${AWG_PORT:-}" ]]      && init_args+=(--awg-port "${AWG_PORT}")
+    _mesh_build_node_extra_args "$py_bin"
+    [[ "${#_MESH_EXTRA_ARGS[@]}" -gt 0 ]] && init_args+=("${_MESH_EXTRA_ARGS[@]}")
 
     local init_json resolved_role
     init_json="$(python3 "$py_bin" "${init_args[@]}" --json)"
@@ -671,13 +980,17 @@ mod_mesh_set_node_role() {
 
 # Главное меню модуля 10 (вызывается из combain.sh пункт 9 и `combain mesh`)
 mod_mesh_menu() {
-    state_load_silent
+    state_ensure_runtime_defaults
     while true; do
+        state_load_silent
         echo ""
         echo -e "${CYAN}====================================================================${NC}"
         echo -e "${BOLD}   Кластер Combain-Mesh (P2P-сеть и управление пользователями)${NC}"
         echo -e "${CYAN}====================================================================${NC}"
-        echo -e " Статус: ${GREEN}$([[ "${MESH_ENABLED:-0}" == "1" ]] && echo "ВКЛ (${MESH_NODE_NAME:-?}, роль: ${MESH_ROLE:-exit}, ${MESH_WG_IP:-?})" || echo "НЕ ИНИЦИАЛИЗИРОВАН")${NC}"
+        echo -e " Статус кластера: ${GREEN}$([[ "${MESH_ENABLED:-0}" == "1" ]] && echo "КЛАСТЕР ВКЛ (${MESH_NODE_NAME:-?}, роль: ${MESH_ROLE:-exit}, ${MESH_WG_IP:-?})" || echo "ОДИНОЧНЫЙ СЕРВЕР (${MESH_NODE_NAME:-node-1}, API 127.0.0.1:${MESH_API_PORT:-22777})")${NC}"
+        if [[ -n "${BASE_DOMAIN:-}" && -n "${USERS_ADMIN_PATH:-}" ]]; then
+            echo -e " Веб-админка    : ${GREEN}https://${BASE_DOMAIN}/${USERS_ADMIN_PATH}/${NC}"
+        fi
         echo ""
         echo " 1) Инициализировать эту ноду (авто-роль по GeoIP: RU -> ru_relay, иначе -> exit)"
         echo " 2) Выдать инвайт-токен в 1 строку (для подключения нового сервера)"

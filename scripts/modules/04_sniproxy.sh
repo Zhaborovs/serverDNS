@@ -6,15 +6,143 @@
 #   - Генерация /etc/sniproxy.conf на базе templates/sniproxy.conf.tpl
 #   - Создание нативного systemd-юнита /etc/systemd/system/sniproxy.service (-f)
 #   - Маршрутизация SNI:
-#       * DNS_DOMAIN -> 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT} (Nginx vhost dns_agh.conf -> AdGuard 8444, защита от HTTP/2 Coalescing)
-#       * BASE_DOMAIN и *.BASE_DOMAIN -> 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT}
+#       * DNS_DOMAIN -> 127.0.0.1:${NGINX_INTERNAL_PP_PORT} proxy_protocol (Nginx vhost dns_agh.conf -> AdGuard 8444)
+#       * BASE_DOMAIN и *.BASE_DOMAIN -> 127.0.0.1:${NGINX_INTERNAL_PP_PORT} proxy_protocol
+#       * Детерминированный псевдо-SNI (c-<16hex>.net) -> 127.0.0.1:${NGINX_IP_AUTH_PP_PORT} proxy_protocol (вход по IP без утечки SAN)
 #       * whitelist_sni.list (для VLESS-Reality) -> 127.0.0.1:${XRAY_REALITY_INTERNAL_PORT}
-#       * geo_domains.list + кастомные + агрегированные Google/Microsoft -> *:443
-#   - Инвариант: запрет глобального шаблона `.* *:443`
+#       * geo_domains.list + кастомные + Google/MS -> *:443 (или ${EXIT_MESH_IP}:443 в каскаде ru_relay)
+#   - Инвариант: запрет глобального шаблона `.* *:443` и глобального `fallback`!
 # ==============================================================================
 
 _sniproxy_escape_regex() {
     printf '%s' "$1" | sed 's/\./\\./g'
+}
+
+# Вычисляет синтетический псевдо-SNI по каноническому IPv4/IPv6 (бит-в-бит как Combain.Shared.Crypto.SynthSni.FromIp)
+_sniproxy_compute_synth_sni() {
+    local raw_ip="${1:-}"
+    [[ -z "$raw_ip" ]] && return 0
+    python3 - "$raw_ip" <<'PYEOF' 2>/dev/null || true
+import hashlib, ipaddress, sys
+raw = sys.argv[1].strip().strip("[]").strip()
+if not raw:
+    sys.exit(0)
+try:
+    canon = ipaddress.ip_address(raw).compressed.lower()
+except ValueError:
+    canon = raw.lower()
+h16 = hashlib.sha256(f"combain-sni-v1:{canon}".encode("utf-8")).hexdigest()[:16]
+print(f"c-{h16}.net")
+PYEOF
+}
+
+# Возвращает валидный target (<mesh_ip>:443 или [<mesh_ipv6>]:443) активной exit-ноды для каскада ru_relay
+_sniproxy_resolve_ru_cascade_upstream() {
+    local role="${MESH_ROLE:-exit}"
+    local cascade_json="${STATE_DIR}/mesh_cascade_target.json"
+    [[ ! -f "$cascade_json" ]] && return 0
+
+    python3 - "$cascade_json" "$role" <<'PYEOF' 2>/dev/null || true
+import ipaddress, json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+env_role = sys.argv[2].strip().lower()
+data = json.loads(path.read_text(encoding="utf-8"))
+local_role = str(data.get("local_role") or env_role).strip().lower()
+if local_role != "ru_relay" and env_role != "ru_relay":
+    sys.exit(0)
+
+exit_obj = data.get("cascade_exit")
+if not isinstance(exit_obj, dict):
+    sys.exit(0)
+raw_mip = str(exit_obj.get("mesh_ip") or "").strip()
+if not raw_mip or "://" in raw_mip:
+    sys.exit(0)
+# Strip CIDR suffix if any
+raw_mip = raw_mip.split("/")[0].strip().strip("[]")
+ip_obj = ipaddress.ip_address(raw_mip)
+if ip_obj.version == 6:
+    print(f"[{ip_obj.compressed}]:443")
+else:
+    print(f"{ip_obj.compressed}:443")
+PYEOF
+}
+
+# Рендерит файл конфигурации sniproxy с заданным режимом proxy_protocol ("1" или "0")
+_sniproxy_render_file() {
+    local out_file="$1"
+    local use_pp="$2"
+    local base_regex="$3"
+    local dns_regex="$4"
+    local whitelist_rules="$5"
+    local geo_rules="$6"
+    local ipv6_listener_block="$7"
+    shift 7
+    local -a synth_snis=("$@")
+
+    local nginx_target_port ip_auth_target_port pp_suffix=""
+    if [[ "$use_pp" == "1" ]]; then
+        nginx_target_port="${NGINX_INTERNAL_PP_PORT:-8446}"
+        ip_auth_target_port="${NGINX_IP_AUTH_PP_PORT:-8447}"
+        pp_suffix=" proxy_protocol"
+    else
+        nginx_target_port="${NGINX_INTERNAL_HTTPS_PORT:-8443}"
+        ip_auth_target_port="${NGINX_IP_AUTH_PORT:-8445}"
+        pp_suffix=""
+    fi
+
+    local dns_rules=""
+    if [[ -n "${DNS_DOMAIN:-}" && "${DNS_DOMAIN}" != "${BASE_DOMAIN:-}" ]]; then
+        dns_rules="    ^${dns_regex}\$ 127.0.0.1:${nginx_target_port}${pp_suffix}"
+    else
+        dns_rules="    # Single-domain режим: /dns-query проксируется через Nginx"
+    fi
+
+    local synth_rules="" s_dom s_esc
+    for s_dom in "${synth_snis[@]}"; do
+        [[ -z "$s_dom" ]] && continue
+        s_esc="$(_sniproxy_escape_regex "$s_dom")"
+        synth_rules+="    ^${s_esc}\$ 127.0.0.1:${ip_auth_target_port}${pp_suffix}"$'\n'
+    done
+    if [[ -z "$synth_rules" ]]; then
+        synth_rules="    # SERVER_IP еще не определен (синтетический псевдо-SNI пропущен)"
+    fi
+
+    python3 - "${PROJECT_ROOT}/templates/sniproxy.conf.tpl" "$out_file" \
+        "$base_regex" "$nginx_target_port" "$nginx_target_port" "$pp_suffix" \
+        "$dns_rules" "$synth_rules" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" <<'PYEOF'
+import sys
+from pathlib import Path
+
+(
+    tpl_path,
+    out_path,
+    base_rx,
+    nginx_port,
+    base_target_port,
+    pp_suffix,
+    dns_rules,
+    synth_rules,
+    wl_rules,
+    geo_rules,
+    ipv6_block,
+) = sys.argv[1:]
+
+content = Path(tpl_path).read_text(encoding="utf-8")
+content = (
+    content.replace("${BASE_DOMAIN_REGEX}", base_rx)
+    .replace("${NGINX_TARGET_PORT}", nginx_port)
+    .replace("${BASE_DOMAIN_TARGET_PORT}", base_target_port)
+    .replace("${SNIPROXY_PP_SUFFIX}", pp_suffix)
+    .replace("${DNS_DOMAIN_RULES}", dns_rules.rstrip())
+    .replace("${SYNTH_IP_AUTH_RULES}", synth_rules.rstrip())
+    .replace("${WHITELIST_SNI_RULES}", wl_rules.rstrip())
+    .replace("${GEO_DOMAIN_RULES}", geo_rules.rstrip())
+    .replace("${IPV6_LISTENER_BLOCK}", ipv6_block.rstrip())
+)
+Path(out_path).write_text(content, encoding="utf-8")
+PYEOF
 }
 
 _sniproxy_install_systemd_unit() {
@@ -50,7 +178,7 @@ mod_sniproxy_setup() {
 }
 
 mod_sniproxy_sync_domains() {
-    state_load_silent
+    state_ensure_runtime_defaults
     log_info "Генерация /etc/sniproxy.conf из пресетов и шаблона..."
 
     if [[ ! -f /etc/systemd/system/sniproxy.service ]]; then
@@ -61,21 +189,13 @@ mod_sniproxy_sync_domains() {
     local excluded_file="${STATE_DIR}/excluded_geo_domains.list"
     touch "$custom_file" "$excluded_file"
 
-    local base_regex dns_regex dns_rules=""
+    local base_regex dns_regex
     base_regex="$(_sniproxy_escape_regex "${BASE_DOMAIN}")"
     dns_regex="$(_sniproxy_escape_regex "${DNS_DOMAIN}")"
-
-    if [[ -n "${DNS_DOMAIN:-}" && "${DNS_DOMAIN}" != "${BASE_DOMAIN}" ]]; then
-        dns_rules="    ^${dns_regex}$ 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT:-8443}"
-    else
-        dns_rules="    # Single-domain режим: /dns-query проксируется через Nginx"
-    fi
 
     # На 443/tcp sniproxy маршрутизирует BASE_DOMAIN напрямую в Nginx (чистый HTTPS 443/tcp: XHTTP + WS + заглушка).
     # Внешние порты VLESS-TLS / Reality по умолчанию отключены (0) ради максимальной маскировки.
     local reality_port="${XRAY_DIRECT_REALITY_PORT:-0}"
-    local nginx_port="${NGINX_INTERNAL_HTTPS_PORT:-8443}"
-    local base_target_port="$nginx_port"
     local whitelist_rules=""
 
     if [[ "$reality_port" != "0" && -n "${REALITY_SNI:-}" && "${REALITY_SNI}" != "${BASE_DOMAIN:-}" ]]; then
@@ -84,6 +204,17 @@ mod_sniproxy_sync_domains() {
         whitelist_rules="    .*${r_esc}\$ 127.0.0.1:${reality_port}"
     else
         whitelist_rules="    # Режим максимальной маскировки: снаружи открыт только 443/tcp (Nginx + Direct-XHTTP/WS)"
+    fi
+
+    # Определяем целевой апстрим для GEO_DOMAIN_RULES (*:443 на exit-ноде или <EXIT_MESH_IP>:443 в каскаде ru_relay)
+    local geo_upstream="*:443"
+    local cascade_target=""
+    cascade_target="$(_sniproxy_resolve_ru_cascade_upstream)"
+    if [[ -n "$cascade_target" ]]; then
+        geo_upstream="$cascade_target"
+        log_info "Каскад RU-Relay -> Exit активен: домены Smart DNS направляются через wg-mesh0 на ${geo_upstream}."
+    elif [[ "${MESH_ROLE:-exit}" == "ru_relay" ]]; then
+        log_warn "Роль ноды ru_relay, но активная exit-нода в ${STATE_DIR}/mesh_cascade_target.json не найдена (оставлен *:443)."
     fi
 
     # Правила обхода геоблокировок (строго из активного списка + агрегированные паттерны Google/MS)
@@ -98,18 +229,23 @@ mod_sniproxy_sync_domains() {
         [[ -z "$g_dom" ]] && continue
         local g_esc
         g_esc="$(_sniproxy_escape_regex "$g_dom")"
-        geo_rules+="    .*${g_esc}\$ *:443"$'\n'
+        geo_rules+="    .*${g_esc}\$ ${geo_upstream}"$'\n'
     done <<< "$effective_domains"
 
     # Агрегированные регулярные выражения для поддоменов Google и Microsoft
-    geo_rules+="    .*google\\.com\$ *:443"$'\n'
-    geo_rules+="    .*googleapis\\.com\$ *:443"$'\n'
-    geo_rules+="    .*google\$ *:443"$'\n'
-    geo_rules+="    .*goog\$ *:443"$'\n'
-    geo_rules+="    .*gstatic\\.com\$ *:443"$'\n'
-    geo_rules+="    .*microsoft\\.com\$ *:443"$'\n'
+    geo_rules+="    .*google\\.com\$ ${geo_upstream}"$'\n'
+    geo_rules+="    .*googleapis\\.com\$ ${geo_upstream}"$'\n'
+    geo_rules+="    .*google\$ ${geo_upstream}"$'\n'
+    geo_rules+="    .*goog\$ ${geo_upstream}"$'\n'
+    geo_rules+="    .*gstatic\\.com\$ ${geo_upstream}"$'\n'
+    geo_rules+="    .*microsoft\\.com\$ ${geo_upstream}"$'\n'
 
     # Проверяем наличие внешнего IPv6 и при наличии включаем dual-stack слушатель [::]:443
+    local srv_ipv4="${SERVER_IP:-}"
+    if [[ -z "$srv_ipv4" ]] && declare -f detect_server_ip >/dev/null 2>&1; then
+        srv_ipv4="$(detect_server_ip 2>/dev/null || true)"
+        [[ -n "$srv_ipv4" ]] && state_set "SERVER_IP" "$srv_ipv4"
+    fi
     local srv_ipv6="${SERVER_IPV6:-}"
     if [[ -z "$srv_ipv6" ]] && declare -f detect_server_ipv6 >/dev/null 2>&1; then
         srv_ipv6="$(detect_server_ipv6 || true)"
@@ -129,25 +265,49 @@ mod_sniproxy_sync_domains() {
         ipv6_listener_block=$'\n'"# IPv6 не обнаружен на этом сервере (только 0.0.0.0:443)"
     fi
 
-    # Безопасная сборка /etc/sniproxy.conf через python для точной подстановки многострочных блоков
-    python3 - "${PROJECT_ROOT}/templates/sniproxy.conf.tpl" "/etc/sniproxy.conf" \
-        "$base_regex" "$nginx_port" "$base_target_port" "$dns_rules" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" <<'PYEOF'
-import sys
-from pathlib import Path
+    # Вычисляем детерминированные псевдо-SNI c-<16hex>.net для IPv4 и (при наличии) IPv6
+    local -a synth_snis=()
+    local s_v4="" s_v6=""
+    [[ -n "$srv_ipv4" ]] && s_v4="$(_sniproxy_compute_synth_sni "$srv_ipv4")"
+    [[ -n "$srv_ipv6" ]] && s_v6="$(_sniproxy_compute_synth_sni "$srv_ipv6")"
+    [[ -n "$s_v4" ]] && synth_snis+=("$s_v4")
+    [[ -n "$s_v6" && "$s_v6" != "$s_v4" ]] && synth_snis+=("$s_v6")
 
-tpl_path, out_path, base_rx, nginx_port, base_target_port, dns_rules, wl_rules, geo_rules, ipv6_block = sys.argv[1:]
-content = Path(tpl_path).read_text(encoding="utf-8")
-content = (
-    content.replace("${BASE_DOMAIN_REGEX}", base_rx)
-    .replace("${NGINX_INTERNAL_HTTPS_PORT}", nginx_port)
-    .replace("${BASE_DOMAIN_TARGET_PORT}", base_target_port)
-    .replace("${DNS_DOMAIN_RULES}", dns_rules.rstrip())
-    .replace("${WHITELIST_SNI_RULES}", wl_rules.rstrip())
-    .replace("${GEO_DOMAIN_RULES}", geo_rules.rstrip())
-    .replace("${IPV6_LISTENER_BLOCK}", ipv6_block.rstrip())
-)
-Path(out_path).write_text(content, encoding="utf-8")
-PYEOF
+    # Рендерим с proxy_protocol и проверяем синтаксис sniproxy -c ... -t (с авто-откатом для старых сборок)
+    local cand_pp="/etc/sniproxy.conf.pp_cand"
+    local cand_plain="/etc/sniproxy.conf.plain_cand"
+    local sniproxy_bin=""
+    sniproxy_bin="$(command -v sniproxy 2>/dev/null || true)"
+
+    _sniproxy_render_file "$cand_pp" "1" "$base_regex" "$dns_regex" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" "${synth_snis[@]}"
+
+    local use_pp_final="1"
+    if [[ -n "$sniproxy_bin" && -x "$sniproxy_bin" ]]; then
+        if "$sniproxy_bin" -h 2>&1 | grep -q -- '-t'; then
+            if ! "$sniproxy_bin" -c "$cand_pp" -t >/dev/null 2>&1; then
+                _sniproxy_render_file "$cand_plain" "0" "$base_regex" "$dns_regex" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" "${synth_snis[@]}"
+                if "$sniproxy_bin" -c "$cand_plain" -t >/dev/null 2>&1; then
+                    use_pp_final="0"
+                    log_warn "Сборка sniproxy не поддерживает proxy_protocol — применен безопасный откат на порты ${NGINX_INTERNAL_HTTPS_PORT:-8443}/${NGINX_IP_AUTH_PORT:-8445}."
+                fi
+            fi
+        elif ! grep -qa 'proxy_protocol' "$sniproxy_bin" 2>/dev/null; then
+            _sniproxy_render_file "$cand_plain" "0" "$base_regex" "$dns_regex" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" "${synth_snis[@]}"
+            use_pp_final="0"
+            log_warn "Бинарник sniproxy собран без поддержки proxy_protocol — применен безопасный откат на порты ${NGINX_INTERNAL_HTTPS_PORT:-8443}/${NGINX_IP_AUTH_PORT:-8445}."
+        fi
+    fi
+
+    if [[ "$use_pp_final" == "1" ]]; then
+        mv -f "$cand_pp" /etc/sniproxy.conf
+        rm -f "$cand_plain"
+        state_set "SNIPROXY_PP_ACTIVE" "1"
+    else
+        mv -f "$cand_plain" /etc/sniproxy.conf
+        rm -f "$cand_pp"
+        state_set "SNIPROXY_PP_ACTIVE" "0"
+    fi
+    chmod 644 /etc/sniproxy.conf
 
     log_info "Перезапуск службы sniproxy..."
     killall sniproxy 2>/dev/null || true

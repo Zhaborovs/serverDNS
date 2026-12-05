@@ -45,6 +45,23 @@ state_set() {
     export "${key}=${val}"
 }
 
+# Гарантирует наличие новых переменных (USERS_ADMIN_PATH, порты IP-Auth/PROXY protocol) на живых серверах при апдейте
+state_ensure_runtime_defaults() {
+    state_load_silent
+    if [[ -z "${USERS_ADMIN_PATH:-}" ]]; then
+        local rnd_sfx
+        if declare -f gen_random_str >/dev/null 2>&1; then
+            rnd_sfx="$(gen_random_str 14)"
+        else
+            rnd_sfx="$(head -c 16 /dev/urandom | sha256sum | cut -c1-14)"
+        fi
+        state_set "USERS_ADMIN_PATH" "usr-${rnd_sfx}"
+    fi
+    [[ -z "${NGINX_IP_AUTH_PORT:-}" ]]     && state_set "NGINX_IP_AUTH_PORT" "8445"
+    [[ -z "${NGINX_INTERNAL_PP_PORT:-}" ]] && state_set "NGINX_INTERNAL_PP_PORT" "8446"
+    [[ -z "${NGINX_IP_AUTH_PP_PORT:-}" ]]  && state_set "NGINX_IP_AUTH_PP_PORT" "8447"
+}
+
 # Интерактивный опрос параметров домена, DNS-режима и генерация случайных секретов
 state_init_interactive() {
     state_load_silent
@@ -99,6 +116,10 @@ state_init_interactive() {
     [[ -z "${SOCKS5_PORT:-}" ]]         && state_set "SOCKS5_PORT" "$(gen_random_free_port 10800 17999)"
 
     [[ -z "${SECRET_PANEL_PATH:-}" ]]   && state_set "SECRET_PANEL_PATH" "adm-$(gen_random_str 10)"
+    [[ -z "${USERS_ADMIN_PATH:-}" ]]    && state_set "USERS_ADMIN_PATH" "usr-$(gen_random_str 14)"
+    [[ -z "${NGINX_IP_AUTH_PORT:-}" ]]  && state_set "NGINX_IP_AUTH_PORT" "8445"
+    [[ -z "${NGINX_INTERNAL_PP_PORT:-}" ]] && state_set "NGINX_INTERNAL_PP_PORT" "8446"
+    [[ -z "${NGINX_IP_AUTH_PP_PORT:-}" ]]  && state_set "NGINX_IP_AUTH_PP_PORT" "8447"
     [[ -z "${XHTTP_VK_PATH:-}" ]]       && state_set "XHTTP_VK_PATH" "api-vk-$(gen_random_str 8)"
     [[ -z "${WS_VK_PATH:-}" ]]          && state_set "WS_VK_PATH" "ws-vk-$(gen_random_str 8)"
     [[ -z "${XHTTP_YA_PATH:-}" ]]       && state_set "XHTTP_YA_PATH" "api-ya-$(gen_random_str 8)"

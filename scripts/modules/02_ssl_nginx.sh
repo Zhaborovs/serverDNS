@@ -27,28 +27,118 @@ _render_docker_compose() {
     log_ok "Файл Docker Compose обновлен: ${dst}"
 }
 
+_ensure_ip_auth_cert() {
+    state_ensure_runtime_defaults
+    local conf_dir="${STATE_DIR}/nginx/conf.d"
+    local crt_file="${conf_dir}/ip_auth.crt"
+    local key_file="${conf_dir}/ip_auth.key"
+    mkdir -p "$conf_dir"
+
+    if [[ ! -s "$crt_file" || ! -s "$key_file" ]]; then
+        log_info "Генерация изолированного ECDSA P-256 сертификата для входа по IP (CN=edge.internal, без BASE_DOMAIN)..."
+        if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -days 3650 -subj "/CN=edge.internal" \
+            -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -keyout "$key_file" -out "$crt_file" >/dev/null 2>&1; then
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -nodes -days 3650 -subj "/CN=edge.internal" \
+                -keyout "$key_file" -out "$crt_file" >/dev/null 2>&1
+        fi
+        chmod 600 "$key_file"
+        chmod 644 "$crt_file"
+    fi
+
+    # Вычисляем 22-символьный SPKI-пин: base64url_nopad(sha256(DER(SPKI))[:16]) — бит-в-бит как в Combain.Shared.SpkiPin
+    local computed_pin=""
+    computed_pin="$(python3 - "$crt_file" <<'PYEOF'
+import base64, hashlib, subprocess, sys
+crt_path = sys.argv[1]
+pem_pub = subprocess.check_output(["openssl", "x509", "-in", crt_path, "-pubkey", "-noout"], text=True)
+b64_body = "".join(line.strip() for line in pem_pub.splitlines() if line and not line.startswith("-----"))
+spki_der = base64.b64decode(b64_body)
+digest16 = hashlib.sha256(spki_der).digest()[:16]
+print(base64.urlsafe_b64encode(digest16).decode("ascii").rstrip("="))
+PYEOF
+)" || true
+
+    if [[ -n "$computed_pin" && "${IP_AUTH_SPKI_PIN:-}" != "$computed_pin" ]]; then
+        state_set "IP_AUTH_SPKI_PIN" "$computed_pin"
+    fi
+}
+
 _render_nginx_conf() {
-    state_load_silent
+    state_ensure_runtime_defaults
+    _ensure_ip_auth_cert
     local nginx_dir="${STATE_DIR}/nginx"
     local tpl="${PROJECT_ROOT}/templates/nginx_site.conf.tpl"
     local dst="${nginx_dir}/conf.d/default.conf"
     mkdir -p "${nginx_dir}/conf.d" "${nginx_dir}/decoy/chunks"
 
     [[ -z "${SUB_TOKEN:-}" ]] && state_set "SUB_TOKEN" "$(gen_random_str 20)"
+    export NGINX_INTERNAL_HTTPS_PORT="${NGINX_INTERNAL_HTTPS_PORT:-8443}"
+    export NGINX_INTERNAL_PP_PORT="${NGINX_INTERNAL_PP_PORT:-8446}"
+    export NGINX_IP_AUTH_PORT="${NGINX_IP_AUTH_PORT:-8445}"
+    export NGINX_IP_AUTH_PP_PORT="${NGINX_IP_AUTH_PP_PORT:-8447}"
+    export USERS_ADMIN_PATH="${USERS_ADMIN_PATH}"
+
     SUB_TITLE_B64="$(printf 'Combain %s' "${BASE_DOMAIN:-VPN}" | base64 | tr -d '\r\n')"
     export SUB_TITLE_B64
     [[ -f "${nginx_dir}/conf.d/sub_payload.b64" ]] || printf '' > "${nginx_dir}/conf.d/sub_payload.b64"
     [[ -f "${nginx_dir}/conf.d/sub_payload.json" ]] || printf '[]' > "${nginx_dir}/conf.d/sub_payload.json"
 
-    local vars='${BASE_DOMAIN} ${DNS_DOMAIN} ${VK_CDN_DOMAIN} ${YA_CDN_DOMAIN} ${NGINX_INTERNAL_HTTPS_PORT} ${AGH_INTERNAL_HTTPS_PORT} ${SECRET_PANEL_PATH} ${XUI_INTERNAL_PORT} ${XHTTP_VK_PATH} ${XRAY_VK_XHTTP_PORT} ${WS_VK_PATH} ${XRAY_VK_WS_PORT} ${XHTTP_YA_PATH} ${XRAY_YA_XHTTP_PORT} ${WS_YA_PATH} ${XRAY_YA_WS_PORT} ${BACKUP_DROP_PATH} ${BACKUP_DROP_INTERNAL_PORT} ${SUB_TOKEN} ${SUB_TITLE_B64}'
+    local vars='${BASE_DOMAIN} ${DNS_DOMAIN} ${VK_CDN_DOMAIN} ${YA_CDN_DOMAIN} ${NGINX_INTERNAL_HTTPS_PORT} ${NGINX_INTERNAL_PP_PORT} ${AGH_INTERNAL_HTTPS_PORT} ${SECRET_PANEL_PATH} ${USERS_ADMIN_PATH} ${XUI_INTERNAL_PORT} ${XHTTP_VK_PATH} ${XRAY_VK_XHTTP_PORT} ${WS_VK_PATH} ${XRAY_VK_WS_PORT} ${XHTTP_YA_PATH} ${XRAY_YA_XHTTP_PORT} ${WS_YA_PATH} ${XRAY_YA_WS_PORT} ${BACKUP_DROP_PATH} ${BACKUP_DROP_INTERNAL_PORT} ${SUB_TOKEN} ${SUB_TITLE_B64}'
     envsubst "$vars" < "$tpl" > "$dst"
+
+    local mesh_api_port="${MESH_API_PORT:-22777}"
+    cat > "${nginx_dir}/conf.d/ip_auth.conf" <<EOF
+server {
+    listen 127.0.0.1:${NGINX_IP_AUTH_PORT} ssl default_server;
+    listen 127.0.0.1:${NGINX_IP_AUTH_PP_PORT} ssl proxy_protocol default_server;
+    http2 on;
+    server_name _;
+
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+
+    ssl_certificate     /etc/nginx/conf.d/ip_auth.crt;
+    ssl_certificate_key /etc/nginx/conf.d/ip_auth.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    access_log off;
+
+    location = /api/v1/client/login {
+        access_log off;
+        limit_req zone=combain_login_limit burst=10 nodelay;
+        proxy_pass http://127.0.0.1:${mesh_api_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Combain-Tls-Port "8445";
+        proxy_read_timeout 15s;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+
+    location / {
+        return 444;
+    }
+}
+EOF
 
     if [[ -n "${DNS_DOMAIN:-}" && "${DNS_DOMAIN}" != "${BASE_DOMAIN:-}" ]]; then
         cat > "${nginx_dir}/conf.d/dns_agh.conf" <<EOF
 server {
     listen 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT} ssl;
+    listen 127.0.0.1:${NGINX_INTERNAL_PP_PORT} ssl proxy_protocol;
     http2 on;
     server_name ${DNS_DOMAIN};
+
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
 
     ssl_certificate     /etc/letsencrypt/live/${BASE_DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${BASE_DOMAIN}/privkey.pem;
@@ -61,11 +151,12 @@ server {
         proxy_ssl_server_name on;
         proxy_ssl_name ${DNS_DOMAIN};
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
     }
 }
@@ -74,7 +165,7 @@ EOF
         rm -f "${nginx_dir}/conf.d/dns_agh.conf"
     fi
 
-    log_ok "Конфигурация Nginx отрендерена: ${dst}"
+    log_ok "Конфигурация Nginx отрендерена: ${dst} (+ ip_auth.conf на :${NGINX_IP_AUTH_PORT}/:${NGINX_IP_AUTH_PP_PORT})."
 }
 
 _generate_noise_chunks() {

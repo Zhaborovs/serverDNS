@@ -93,6 +93,9 @@ fw_apply_base_rules() {
         "3000"
         "${NGINX_INTERNAL_HTTPS_PORT:-8443}"
         "${AGH_INTERNAL_HTTPS_PORT:-8444}"
+        "${NGINX_IP_AUTH_PORT:-8445}"
+        "${NGINX_INTERNAL_PP_PORT:-8446}"
+        "${NGINX_IP_AUTH_PP_PORT:-8447}"
         "${BACKUP_DROP_INTERNAL_PORT:-20999}"
     )
     [[ -n "${XUI_INTERNAL_PORT:-}" ]] && internal_ports+=("${XUI_INTERNAL_PORT}")

@@ -6,10 +6,10 @@ Server-Combain — Менеджер конфигурации AdGuardHome.yaml.
   - Создание/обновление /opt/AdGuardHome/AdGuardHome.yaml с защищенным DoH/DoT/DoQ
   - Применение пресета доменов из config/presets/geo_domains.list + custom_geo_domains.list
     (исключая домены из excluded_geo_domains.list)
-  - Формирование 3 правил на каждый домен:
+  - Формирование 3 правил на каждый домен (с чистым RFC NODATA для AAAA/HTTPS):
       ||domain^$dnsrewrite=NOERROR;A;<SERVER_IP>
-      ||domain^$dnstype=AAAA
-      ||domain^$dnstype=HTTPS
+      ||domain^$dnstype=AAAA,dnsrewrite=NOERROR;;
+      ||domain^$dnstype=HTTPS,dnsrewrite=NOERROR;;
   - Идемпотентное добавление/удаление доменов и массовая замена IP при переезде
 
 ВАЖНО: Перед изменением AdGuardHome.yaml вызывающий скрипт ОБЯЗАН остановить
@@ -128,14 +128,17 @@ def _load_telemetry_block_domains() -> list[str]:
 
 
 def build_user_rules(domains: list[str], server_ip: str) -> list[str]:
-    """Формирует блок правил DNS-подмены + блокировку AAAA/HTTPS-утечек и RU SDK-телеметрии."""
+    """Формирует блок правил DNS-подмены + чистый NODATA для AAAA/HTTPS и блокировку RU SDK-телеметрии."""
     rules: list[str] = [BEGIN_MARKER]
+    geo_set = {d.strip().lower() for d in domains}
     for domain in domains:
         rules.append(f"||{domain}^$dnsrewrite=NOERROR;A;{server_ip}")
-        rules.append(f"||{domain}^$dnstype=AAAA")
-        rules.append(f"||{domain}^$dnstype=HTTPS")
+        rules.append(f"||{domain}^$dnstype=AAAA,dnsrewrite=NOERROR;;")
+        rules.append(f"||{domain}^$dnstype=HTTPS,dnsrewrite=NOERROR;;")
     rules.append("! --- Блокировка RU SDK-телеметрии (MAX / VK / AppMetrica / IP-пробы) ---")
     for t_dom in _load_telemetry_block_domains():
+        if t_dom in geo_set:
+            continue
         rules.append(f"||{t_dom}^")
     rules.append(END_MARKER)
     return rules
@@ -180,11 +183,54 @@ def save_yaml_with_backup(config_path: Path, data: dict[str, Any]) -> None:
     config_path.write_text(dumped, encoding="utf-8")
 
 
-def cmd_init_config(args: argparse.Namespace) -> int:
-    data = load_yaml_safe(args.config)
-
+def _ensure_filtering_and_proxies(data: dict[str, Any]) -> None:
+    """Гарантирует активный движок фильтрации AdGuard Home и доверие к локальному Nginx-прокси."""
     if "schema_version" not in data:
         data["schema_version"] = 29
+
+    schema_ver = 29
+    try:
+        schema_ver = int(data.get("schema_version", 29))
+    except (TypeError, ValueError):
+        schema_ver = 29
+
+    filtering_cfg = data.get("filtering")
+    if not isinstance(filtering_cfg, dict):
+        filtering_cfg = {}
+    filtering_cfg["protection_enabled"] = True
+    filtering_cfg["filtering_enabled"] = True
+    filtering_cfg.setdefault("blocking_mode", "default")
+    filtering_cfg.setdefault("blocking_ipv4", "")
+    filtering_cfg.setdefault("blocking_ipv6", "")
+    if schema_ver >= 31 or "rewrites_enabled" in filtering_cfg:
+        filtering_cfg["rewrites_enabled"] = True
+    data["filtering"] = filtering_cfg
+
+    data.setdefault("filters", [])
+
+    dns_cfg = data.get("dns")
+    if not isinstance(dns_cfg, dict):
+        dns_cfg = {}
+    trusted = dns_cfg.get("trusted_proxies")
+    if not isinstance(trusted, list) or not trusted:
+        dns_cfg["trusted_proxies"] = ["127.0.0.0/8", "::1/128"]
+    else:
+        for cidr in ("127.0.0.0/8", "::1/128"):
+            if cidr not in trusted and "127.0.0.1/32" not in trusted:
+                trusted.append(cidr)
+        dns_cfg["trusted_proxies"] = trusted
+    data["dns"] = dns_cfg
+
+    # Если TLS уже сконфигурирован с конкретным server_name, закрываем утечку SAN на порту 853 (strict_sni_check)
+    tls_cfg = data.get("tls")
+    if isinstance(tls_cfg, dict) and tls_cfg.get("enabled") and tls_cfg.get("server_name"):
+        tls_cfg["strict_sni_check"] = True
+        data["tls"] = tls_cfg
+
+
+def cmd_init_config(args: argparse.Namespace) -> int:
+    data = load_yaml_safe(args.config)
+    _ensure_filtering_and_proxies(data)
 
     # Веб-админка: внутренний HTTP порт 3000 закрыт iptables, вход через sniproxy -> HTTPS
     data["http"] = data.get("http", {})
@@ -211,7 +257,13 @@ def cmd_init_config(args: argparse.Namespace) -> int:
     dns_cfg["cache_ttl_min"] = 60
     dns_cfg["cache_ttl_max"] = 3600
     dns_cfg["cache_optimistic"] = True
-    dns_cfg["edns_client_subnet"] = {"enabled": False}
+    ecs_cfg = dns_cfg.get("edns_client_subnet")
+    if not isinstance(ecs_cfg, dict):
+        ecs_cfg = {}
+    ecs_cfg["enabled"] = False
+    ecs_cfg.setdefault("use_custom", False)
+    ecs_cfg.setdefault("custom_ip", "")
+    dns_cfg["edns_client_subnet"] = ecs_cfg
     data["dns"] = dns_cfg
 
     tls_cfg = data.get("tls", {})
@@ -221,7 +273,7 @@ def cmd_init_config(args: argparse.Namespace) -> int:
     tls_cfg["port_https"] = args.https_port
     tls_cfg["port_dns_over_tls"] = args.dot_port
     tls_cfg["port_dns_over_quic"] = args.dot_port
-    tls_cfg["strict_sni_check"] = False
+    tls_cfg["strict_sni_check"] = True
     tls_cfg["certificate_path"] = str(args.cert)
     tls_cfg["private_key_path"] = str(args.key)
     data["tls"] = tls_cfg
@@ -238,6 +290,7 @@ def cmd_init_config(args: argparse.Namespace) -> int:
 
 def cmd_apply_preset(args: argparse.Namespace) -> int:
     data = load_yaml_safe(args.config)
+    _ensure_filtering_and_proxies(data)
     domains = collect_effective_domains(args.preset, args.custom, args.excluded)
     managed_block = build_user_rules(domains, args.ip)
     data["user_rules"] = merge_user_rules(data.get("user_rules"), managed_block)
@@ -282,6 +335,7 @@ def cmd_remove_domain(args: argparse.Namespace) -> int:
 
 def cmd_replace_ip(args: argparse.Namespace) -> int:
     data = load_yaml_safe(args.config)
+    _ensure_filtering_and_proxies(data)
     rules = data.get("user_rules") or []
     updated: list[str] = []
     replaced_count = 0

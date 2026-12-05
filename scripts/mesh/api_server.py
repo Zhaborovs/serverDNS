@@ -3,28 +3,71 @@
 Combain-Mesh threaded HTTP API server.
 
 Endpoints:
-  - Mesh peer (HMAC-SHA256 authenticated via X-Mesh-Sig + X-Mesh-Timestamp):
+  - Mesh peer (HMAC-SHA256 authenticated via X-Mesh-Sig + X-Mesh-Timestamp, peer/local socket only):
       GET  /mesh/health
       POST /mesh/sync
-  - Client (token + optional X-HWID device enforcement):
+      POST /mesh/update
+  - Client (SCRAM-SHA-256-PLUS / Token + HWID enforcement):
+      POST /api/v1/client/login
       GET  /api/v1/client/bootstrap
+      GET  /api/v1/client/apple-doh.mobileconfig
       GET  /u-json/<sub_token>
       GET  /u/<sub_token>
+      GET  /go
+  - Web Admin (Session cookie `__Host-combain_adm` + `X-CSRF-Token` + CSP nonce):
+      GET  /<USERS_ADMIN_PATH>/
+      POST /<USERS_ADMIN_PATH>/api/login
+      POST /<USERS_ADMIN_PATH>/api/logout
+      GET  /<USERS_ADMIN_PATH>/api/session
+      GET  /<USERS_ADMIN_PATH>/api/overview
+      POST /<USERS_ADMIN_PATH>/api/users
+      POST /<USERS_ADMIN_PATH>/api/users/action
+      POST /<USERS_ADMIN_PATH>/api/sync-now
 """
 
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
+import hashlib
+import hmac
+from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
 import sys
 import threading
+import time
 from typing import Any
 import urllib.parse
+import uuid
 
-from .mesh_db import MeshDB, now_ms
+from .mesh_db import (
+    SCRAM_DEFAULT_ITERATIONS,
+    SELF_RESET_COOLDOWN_MS,
+    MeshDB,
+    compute_spki_pin_from_cert_der,
+    compute_spki_pin_from_pem_file,
+    extract_first_pem_cert_der,
+    from_base64url_nopad,
+    generate_access_code,
+    infer_device_name_from_ua,
+    normalize_access_code,
+    normalize_username,
+    now_ms,
+    parse_scram_verifier,
+    sanitize_device_name,
+    to_base64url_nopad,
+    validate_hwid,
+)
 from .mesh_sync import (
     DEFAULT_API_PORT,
     DEFAULT_MAX_SKEW_SEC,
@@ -32,6 +75,16 @@ from .mesh_sync import (
     verify_mesh_request,
 )
 
+
+SCRAM_GS2_HEADER = "p=tls-server-end-point,,"
+SCRAM_SESSION_TTL_SEC = 60.0
+MOBILECONFIG_TICKET_TTL_SEC = 300
+ADMIN_SESSION_TTL_SEC = 12 * 3600
+MAX_JSON_BODY_BYTES = 65_536
+MAX_MESH_SYNC_BODY_BYTES = 4 * 1024 * 1024
+
+DEFAULT_SERVER_STATE_DIR = Path("/etc/server-combain")
+DEFAULT_IP_AUTH_CERT_PATH = DEFAULT_SERVER_STATE_DIR / "nginx" / "conf.d" / "ip_auth.crt"
 
 # Anti-TSPU constants (aligned with scripts/py_helpers/xui_db_manager.py)
 DIRECT_XHTTP_XMUX = {
@@ -451,8 +504,647 @@ def build_vless_base64_subscription(
 
 
 # ----------------------------------------------------------------------
-# Threaded HTTP Server
+# Short-Lived Mobileconfig Tickets, Apple Profile Builder & Telegram Cards
 # ----------------------------------------------------------------------
+
+
+def create_mobileconfig_ticket(
+    mesh_secret: str,
+    user_id: str,
+    node_id: str = "",
+    ttl_sec: int = MOBILECONFIG_TICKET_TTL_SEC,
+) -> str:
+    """Create a 5-minute HMAC-signed ticket for iOS/macOS `.mobileconfig` downloads."""
+    payload = {
+        "u": str(user_id),
+        "n": str(node_id or ""),
+        "e": int(time.time()) + int(ttl_sec),
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = to_base64url_nopad(raw)
+    sig = hmac.new(mesh_secret.encode("utf-8"), b"mcfg-v1:" + b64.encode("ascii"), hashlib.sha256).digest()[:16]
+    return f"{b64}.{to_base64url_nopad(sig)}"
+
+
+def verify_mobileconfig_ticket(mesh_secret: str, ticket: str) -> tuple[str, str] | None:
+    """Verify 5-minute `.mobileconfig` HMAC ticket. Returns `(user_id, node_id)` or `None`."""
+    if not mesh_secret or not ticket or "." not in ticket:
+        return None
+    b64, sig_part = ticket.strip().split(".", 1)
+    try:
+        actual_sig = from_base64url_nopad(sig_part)
+        expected_sig = hmac.new(
+            mesh_secret.encode("utf-8"),
+            b"mcfg-v1:" + b64.encode("ascii"),
+            hashlib.sha256,
+        ).digest()[:16]
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        data = json.loads(from_base64url_nopad(b64).decode("utf-8"))
+        if int(data.get("e") or 0) < int(time.time()):
+            return None
+        uid = str(data.get("u") or "").strip()
+        nid = str(data.get("n") or "").strip()
+        return (uid, nid) if uid else None
+    except Exception:
+        return None
+
+
+def build_apple_doh_mobileconfig(
+    *,
+    dns_domain: str,
+    node_name: str,
+    public_ip: str = "",
+    public_ipv6: str = "",
+    sign_cert_dir: Path | None = None,
+) -> bytes:
+    """
+    Generate Apple `com.apple.dnsSettings.managed` `.mobileconfig` XML via `plistlib.dumps()`,
+    with Captive Portal bypass rules and optional Let's Encrypt S/MIME signing (`openssl smime`).
+    """
+    clean_dom = dns_domain.strip().lower()
+    if not clean_dom:
+        raise ValueError("dns_domain must not be empty")
+    label = (node_name or clean_dom).strip()
+
+    dns_settings: dict[str, Any] = {
+        "DNSProtocol": "HTTPS",
+        "ServerURL": f"https://{clean_dom}/dns-query",
+    }
+    srv_addrs: list[str] = []
+    for cand in (public_ip, public_ipv6):
+        c = (cand or "").strip()
+        if c:
+            try:
+                srv_addrs.append(ipaddress.ip_address(c).compressed)
+            except ValueError:
+                pass
+    if srv_addrs:
+        dns_settings["ServerAddresses"] = srv_addrs
+
+    profile_dict: dict[str, Any] = {
+        "PayloadType": "Configuration",
+        "PayloadVersion": 1,
+        "PayloadIdentifier": f"com.combain.smartdns.{clean_dom}",
+        "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-profile:{clean_dom}")),
+        "PayloadDisplayName": f"Combain Smart DNS ({label})",
+        "PayloadDescription": (
+            "Зашифрованный Smart DNS поверх HTTPS (DoH) с сохранением работы "
+            "Wi-Fi авторизации в метро, отелях и аэропортах."
+        ),
+        "PayloadOrganization": "Server-Combain",
+        "PayloadRemovalDisallowed": False,
+        "PayloadScope": "System",
+        "PayloadContent": [
+            {
+                "PayloadType": "com.apple.dnsSettings.managed",
+                "PayloadVersion": 1,
+                "PayloadIdentifier": f"com.combain.smartdns.{clean_dom}.dnssettings",
+                "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-dnssettings:{clean_dom}")),
+                "PayloadDisplayName": f"Combain DoH ({label})",
+                "ProhibitDisablement": False,
+                "DNSSettings": dns_settings,
+                "OnDemandRules": [
+                    {
+                        "Action": "EvaluateConnection",
+                        "ActionParameters": [
+                            {
+                                "DomainAction": "NeverConnect",
+                                "Domains": [
+                                    "captive.apple.com",
+                                    "local",
+                                    "lan",
+                                    "home.arpa",
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "Action": "Connect",
+                    },
+                ],
+            }
+        ],
+    }
+
+    xml_bytes = plistlib.dumps(profile_dict, fmt=plistlib.FMT_XML, sort_keys=False)
+
+    if sign_cert_dir is not None and sign_cert_dir.is_dir() and shutil.which("openssl"):
+        cert_pem = sign_cert_dir / "cert.pem"
+        chain_pem = sign_cert_dir / "chain.pem"
+        privkey_pem = sign_cert_dir / "privkey.pem"
+        if cert_pem.is_file() and chain_pem.is_file() and privkey_pem.is_file():
+            try:
+                proc = subprocess.run(
+                    [
+                        "openssl",
+                        "smime",
+                        "-sign",
+                        "-signer",
+                        str(cert_pem),
+                        "-inkey",
+                        str(privkey_pem),
+                        "-certfile",
+                        str(chain_pem),
+                        "-noderts",
+                        "-outform",
+                        "der",
+                        "-binary",
+                    ],
+                    input=xml_bytes,
+                    capture_output=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    return proc.stdout
+            except Exception:
+                pass
+
+    return xml_bytes
+
+
+def parse_env_file(env_path: Path) -> dict[str, str]:
+    """Safely parse KEY="VALUE" pairs from `/etc/server-combain/state.env` without shell execution."""
+    result: dict[str, str] = {}
+    if not env_path.is_file():
+        return result
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                val = val[1:-1]
+            result[key] = val
+    except Exception:
+        pass
+    return result
+
+
+def build_comb_uri(
+    *,
+    host: str,
+    username: str | None = None,
+    access_code: str | None = None,
+    sub_token: str | None = None,
+    spki_pin: str = "",
+) -> str:
+    """Format `comb://<user>:<code>@<host>[?s=<spki>]` or `comb://tok:<sub_token>@<host>[?s=<spki>]`."""
+    clean_host = (host or "").strip()
+    if ":" in clean_host and not clean_host.startswith("["):
+        clean_host = f"[{clean_host}]"
+    if sub_token and not access_code:
+        left = "tok"
+        right = urllib.parse.quote(sub_token.strip(), safe="")
+    else:
+        left = urllib.parse.quote((username or "").strip().lower(), safe="")
+        right = urllib.parse.quote((access_code or "").strip(), safe="-")
+    uri = f"comb://{left}:{right}@{clean_host}"
+    if spki_pin:
+        uri += f"?s={urllib.parse.quote(spki_pin.strip(), safe='-_')}"
+    return uri
+
+
+def format_telegram_access_card(
+    *,
+    username: str,
+    comb_uri: str,
+    sub_json_url: str,
+    access_code: str | None = None,
+    server_host: str = "",
+) -> str:
+    """Format a clean ready-to-send Russian access card for Telegram."""
+    lines = [
+        f"🛡 Доступ Combain ({username})",
+        "",
+        "💻 Для Windows (1 клик — скопируйте это сообщение целиком и откройте Combain):",
+        comb_uri,
+    ]
+    if access_code and server_host:
+        lines.extend(
+            [
+                "",
+                f"Сервер: {server_host}",
+                f"Логин: {username}",
+                f"Код входа: {access_code}",
+            ]
+        )
+    if sub_json_url:
+        lines.extend(
+            [
+                "",
+                "📱 Полный VPN для телефона (v2RayTun / Happ):",
+                sub_json_url,
+            ]
+        )
+    return "\n".join(lines)
+
+
+_GO_LAUNCH_HTML = """<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Combain — Быстрый вход</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:16px}
+  .card{max-width:440px;width:100%;background:#161b22;border:1px solid #30363d;border-radius:16px;padding:28px;box-sizing:border-box}
+  h1{font-size:20px;margin:0 0 10px}
+  p{font-size:14px;color:#8b949e;line-height:1.5;margin:0 0 18px}
+  .btn{display:block;width:100%;padding:12px 16px;border-radius:10px;border:none;font-size:15px;font-weight:600;
+       cursor:pointer;text-align:center;text-decoration:none;box-sizing:border-box;margin-bottom:10px}
+  .primary{background:#238636;color:#fff}
+  .secondary{background:#21262d;color:#c9d1d9;border:1px solid #30363d}
+  code{display:block;word-break:break-all;background:#0d1117;border:1px solid #30363d;padding:10px;border-radius:8px;
+       font-size:12px;color:#79c0ff;margin-bottom:14px}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Подключение Combain</h1>
+  <p id="status">Проверяем ключ быстрого входа в локальном браузере...</p>
+  <code id="keyBox" class="hidden"></code>
+  <button id="openBtn" class="btn primary hidden" type="button">Открыть в приложении Combain</button>
+  <button id="copyBtn" class="btn secondary hidden" type="button">Скопировать ключ в буфер обмена</button>
+</div>
+<script nonce="__CSP_NONCE__">
+(function(){
+  var statusEl = document.getElementById('status');
+  var keyBox = document.getElementById('keyBox');
+  var openBtn = document.getElementById('openBtn');
+  var copyBtn = document.getElementById('copyBtn');
+  var rawHash = (window.location.hash || '').replace(/^#/, '').trim();
+  if (!rawHash) {
+    statusEl.textContent = 'Ключ доступа не передан в ссылке (#...). Скопируйте сообщение от администратора в приложение Combain.';
+    return;
+  }
+  var decoded = '';
+  try {
+    if (rawHash.indexOf('comb://') === 0) {
+      decoded = decodeURIComponent(rawHash);
+    } else {
+      var b64 = rawHash.replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      decoded = decodeURIComponent(escape(window.atob(b64)));
+    }
+  } catch (e) {
+    statusEl.textContent = 'Некорректный формат ключа быстрого входа.';
+    return;
+  }
+  if (!/^comb:\\/\\/[A-Za-z0-9_.%~:@?=&\\-\\[\\]]+$/.test(decoded)) {
+    statusEl.textContent = 'Ключ отклонен проверкой безопасности.';
+    return;
+  }
+  keyBox.textContent = decoded;
+  keyBox.classList.remove('hidden');
+  openBtn.classList.remove('hidden');
+  copyBtn.classList.remove('hidden');
+  statusEl.textContent = 'Нажмите «Открыть в приложении Combain» или скопируйте ключ (приложение подхватит его автоматически).';
+  openBtn.addEventListener('click', function(){ window.location.href = decoded; });
+  copyBtn.addEventListener('click', function(){
+    navigator.clipboard.writeText(decoded).then(function(){
+      copyBtn.textContent = 'Скопировано!';
+      setTimeout(function(){ copyBtn.textContent = 'Скопировать ключ в буфер обмена'; }, 2000);
+    });
+  });
+  window.location.href = decoded;
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ----------------------------------------------------------------------
+# Rate Limiter, SCRAM Ephemeral Challenge Store & Admin Sessions
+# ----------------------------------------------------------------------
+
+
+def _normalize_rate_limit_ip_bucket(ip_str: str) -> tuple[str, str]:
+    """Return `(exact_or_64_key, subnet_key)` normalizing IPv6 to `/64` and IPv4 to `/32` + `/24`."""
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+        if isinstance(addr, ipaddress.IPv6Address):
+            net64 = ipaddress.ip_network(f"{addr.compressed}/64", strict=False)
+            return str(net64), str(net64)
+        net24 = ipaddress.ip_network(f"{addr.compressed}/24", strict=False)
+        return addr.compressed, str(net24)
+    except ValueError:
+        return "unknown", "unknown"
+
+
+class _BoundedFailureWindow:
+    """Thread-safe bounded sliding-window failure tracker."""
+
+    def __init__(self, max_keys: int = 4096) -> None:
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, list[float]] = OrderedDict()
+
+    def is_limited(self, key: str, max_failures: int, window_sec: float) -> bool:
+        if not key:
+            return False
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            hits = self._buckets.get(key)
+            if not hits:
+                return False
+            fresh = [t for t in hits if t >= cutoff]
+            if fresh:
+                self._buckets[key] = fresh
+                self._buckets.move_to_end(key)
+            else:
+                self._buckets.pop(key, None)
+            return len(fresh) >= max_failures
+
+    def record_failure(self, key: str, window_sec: float) -> int:
+        if not key:
+            return 0
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            hits = [t for t in self._buckets.get(key, []) if t >= cutoff]
+            hits.append(now)
+            self._buckets[key] = hits
+            self._buckets.move_to_end(key)
+            while len(self._buckets) > self._max_keys:
+                self._buckets.popitem(last=False)
+            return len(hits)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+
+class _ScramSessionStore:
+    """Short-lived (60s) one-time SCRAM challenge store."""
+
+    def __init__(self, max_sessions: int = 2048, ttl_sec: float = SCRAM_SESSION_TTL_SEC) -> None:
+        self._max_sessions = max_sessions
+        self._ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def create(self, data: dict[str, Any]) -> str:
+        sid = secrets.token_urlsafe(18)
+        now = time.monotonic()
+        record = dict(data)
+        record["expires_mono"] = now + self._ttl_sec
+        with self._lock:
+            self._purge_expired_locked(now)
+            self._sessions[sid] = record
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+        return sid
+
+    def pop(self, sid: str) -> dict[str, Any] | None:
+        if not sid:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._purge_expired_locked(now)
+            rec = self._sessions.pop(sid, None)
+            if rec is None or float(rec.get("expires_mono", 0)) < now:
+                return None
+            return rec
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired = [k for k, v in self._sessions.items() if float(v.get("expires_mono", 0)) < now]
+        for k in expired:
+            self._sessions.pop(k, None)
+
+
+class _AdminSessionStore:
+    """In-memory Web Admin session store with HMAC CSRF tokens."""
+
+    def __init__(self, mesh_secret: str, ttl_sec: int = ADMIN_SESSION_TTL_SEC) -> None:
+        self._secret = mesh_secret
+        self._ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def create(self, admin_user: str) -> tuple[str, str]:
+        tok = secrets.token_urlsafe(32)
+        csrf = hmac.new(
+            self._secret.encode("utf-8"),
+            b"adm-csrf:" + tok.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        with self._lock:
+            self._purge_locked()
+            self._sessions[tok] = {
+                "user": admin_user,
+                "csrf": csrf,
+                "exp": time.monotonic() + self._ttl_sec,
+            }
+            while len(self._sessions) > 64:
+                self._sessions.popitem(last=False)
+        return tok, csrf
+
+    def get(self, tok: str | None) -> dict[str, Any] | None:
+        if not tok:
+            return None
+        with self._lock:
+            self._purge_locked()
+            rec = self._sessions.get(tok)
+            return dict(rec) if rec else None
+
+    def delete(self, tok: str | None) -> None:
+        if not tok:
+            return
+        with self._lock:
+            self._sessions.pop(tok, None)
+
+    def _purge_locked(self) -> None:
+        now = time.monotonic()
+        for k in [k for k, v in self._sessions.items() if float(v["exp"]) < now]:
+            self._sessions.pop(k, None)
+
+
+# ----------------------------------------------------------------------
+# Shared Server State & Threaded HTTP Server
+# ----------------------------------------------------------------------
+
+
+class _SharedApiContext:
+    """Holds shared rate-limiters, SCRAM challenges, cert cache, and admin sessions across listeners."""
+
+    def __init__(
+        self,
+        *,
+        db: MeshDB,
+        local_node_id: str,
+        mesh_secret: str,
+        sync_engine: MeshSyncEngine | None = None,
+        max_skew_sec: int = DEFAULT_MAX_SKEW_SEC,
+        state_dir: Path | None = None,
+        users_admin_path: str | None = None,
+        admin_username: str | None = None,
+        admin_password: str | None = None,
+        tls_cert_der_by_port: dict[str, bytes] | None = None,
+        letsencrypt_live_dir: Path | None = None,
+        admin_fail_delay_sec: float = 0.25,
+    ) -> None:
+        self.db = db
+        self.local_node_id = local_node_id
+        self.mesh_secret = mesh_secret
+        self.sync_engine = sync_engine
+        self.max_skew_sec = int(max_skew_sec)
+        self.state_dir = state_dir or DEFAULT_SERVER_STATE_DIR
+        self.explicit_users_admin_path = users_admin_path
+        self.explicit_admin_user = admin_username
+        self.explicit_admin_pass = admin_password
+        self.tls_cert_der_by_port: dict[str, bytes] = dict(tls_cert_der_by_port or {})
+        self.letsencrypt_live_dir = letsencrypt_live_dir or Path("/etc/letsencrypt/live")
+        self.admin_fail_delay_sec = float(admin_fail_delay_sec)
+
+        self.ip_failures = _BoundedFailureWindow()
+        self.subnet_failures = _BoundedFailureWindow()
+        self.user_failures = _BoundedFailureWindow()
+        self.admin_ip_failures = _BoundedFailureWindow()
+        self.admin_fail_mutex = threading.Lock()
+        self.kdf_semaphore = threading.BoundedSemaphore(4)
+        self.scram_sessions = _ScramSessionStore()
+        self.admin_sessions = _AdminSessionStore(mesh_secret or secrets.token_hex(16))
+
+        self._cert_cache_lock = threading.Lock()
+        self._cert_cache: dict[str, tuple[float, bytes]] = {}
+
+    def load_state_env(self) -> dict[str, str]:
+        env_map: dict[str, str] = {}
+        for candidate in (
+            self.state_dir / "state.env",
+            self.db.db_path.parent / "state.env",
+        ):
+            if candidate.is_file():
+                env_map.update(parse_env_file(candidate))
+                break
+        for k in (
+            "USERS_ADMIN_PATH",
+            "USERS_ADMIN_USER",
+            "USERS_ADMIN_PASS",
+            "PANEL_USER",
+            "PANEL_PASS",
+            "AGH_USER",
+            "AGH_PASS",
+            "BASE_DOMAIN",
+            "DNS_DOMAIN",
+            "SERVER_IP",
+            "AGH_CUSTOM_DOT_PORT",
+            "IP_AUTH_SPKI_PIN",
+            "MTPROTO_PORT",
+            "MTPROTO_SECRET",
+            "SOCKS5_PORT",
+            "SOCKS5_USER",
+            "SOCKS5_PASS",
+        ):
+            if k in os.environ and os.environ[k]:
+                env_map[k] = os.environ[k]
+        return env_map
+
+    def resolve_users_admin_path(self, state_env: dict[str, str] | None = None) -> str:
+        if self.explicit_users_admin_path is not None:
+            return self.explicit_users_admin_path.strip("/")
+        env = state_env if state_env is not None else self.load_state_env()
+        return (env.get("USERS_ADMIN_PATH") or "").strip().strip("/")
+
+    def resolve_admin_credentials(self, state_env: dict[str, str] | None = None) -> tuple[str, str]:
+        env = state_env if state_env is not None else self.load_state_env()
+        user = (
+            self.explicit_admin_user
+            or env.get("USERS_ADMIN_USER")
+            or env.get("PANEL_USER")
+            or env.get("AGH_USER")
+            or "admin"
+        ).strip()
+        pw = (
+            self.explicit_admin_pass
+            or env.get("USERS_ADMIN_PASS")
+            or env.get("PANEL_PASS")
+            or env.get("AGH_PASS")
+            or ""
+        ).strip()
+        return user, pw
+
+    def get_tls_cert_der(self, tls_port: str, state_env: dict[str, str] | None = None) -> bytes | None:
+        port_key = (tls_port or "8443").strip()
+        if port_key in self.tls_cert_der_by_port:
+            return self.tls_cert_der_by_port[port_key]
+        if "*" in self.tls_cert_der_by_port:
+            return self.tls_cert_der_by_port["*"]
+
+        env = state_env if state_env is not None else self.load_state_env()
+        if port_key == "8445":
+            cand = self.state_dir / "nginx" / "conf.d" / "ip_auth.crt"
+            if not cand.is_file():
+                cand = DEFAULT_IP_AUTH_CERT_PATH
+        else:
+            base_dom = env.get("BASE_DOMAIN") or ""
+            if not base_dom and self.local_node_id:
+                ln = self.db.get_node(self.local_node_id)
+                if ln:
+                    base_dom = str(ln.get("base_domain") or "")
+            if not base_dom:
+                return None
+            cand = self.letsencrypt_live_dir / base_dom / "fullchain.pem"
+
+        if not cand.is_file():
+            return None
+
+        key_str = str(cand)
+        try:
+            mtime = cand.stat().st_mtime
+            with self._cert_cache_lock:
+                cached = self._cert_cache.get(key_str)
+                if cached and cached[0] == mtime:
+                    return cached[1]
+            der = extract_first_pem_cert_der(cand.read_bytes())
+            with self._cert_cache_lock:
+                self._cert_cache[key_str] = (mtime, der)
+            return der
+        except Exception:
+            return None
+
+    def get_local_ip_spki_pin(self, state_env: dict[str, str] | None = None) -> str:
+        if "8445" in self.tls_cert_der_by_port:
+            try:
+                return compute_spki_pin_from_cert_der(self.tls_cert_der_by_port["8445"])
+            except Exception:
+                pass
+        env = state_env if state_env is not None else self.load_state_env()
+        if env.get("IP_AUTH_SPKI_PIN"):
+            return env["IP_AUTH_SPKI_PIN"].strip()
+        for cand in (
+            self.state_dir / "nginx" / "conf.d" / "ip_auth.crt",
+            DEFAULT_IP_AUTH_CERT_PATH,
+        ):
+            pin = compute_spki_pin_from_pem_file(cand)
+            if pin:
+                return pin
+        return ""
+
+    def has_active_local_cascade(self) -> bool:
+        for parent in (self.db.db_path.parent, self.state_dir):
+            cand = parent / "mesh_cascade_target.json"
+            if cand.is_file():
+                try:
+                    obj = json.loads(cand.read_text(encoding="utf-8"))
+                    ce = obj.get("cascade_exit")
+                    if isinstance(ce, dict) and str(ce.get("mesh_ip") or "").strip():
+                        return True
+                except Exception:
+                    pass
+        return False
 
 
 class _MeshHTTPServer(ThreadingHTTPServer):
@@ -464,27 +1156,44 @@ class _MeshHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_class: type[BaseHTTPRequestHandler],
         *,
-        db: MeshDB,
-        local_node_id: str,
-        mesh_secret: str,
-        sync_engine: MeshSyncEngine | None = None,
-        max_skew_sec: int = DEFAULT_MAX_SKEW_SEC,
+        ctx: _SharedApiContext,
+        is_peer_listener: bool = False,
     ) -> None:
-        self.db = db
-        self.local_node_id = local_node_id
-        self.mesh_secret = mesh_secret
-        self.sync_engine = sync_engine
-        self.max_skew_sec = int(max_skew_sec)
+        self.ctx = ctx
+        self.db = ctx.db
+        self.local_node_id = ctx.local_node_id
+        self.mesh_secret = ctx.mesh_secret
+        self.sync_engine = ctx.sync_engine
+        self.max_skew_sec = ctx.max_skew_sec
+        self.is_peer_listener = is_peer_listener
         super().__init__(server_address, handler_class)
 
 
 class MeshRequestHandler(BaseHTTPRequestHandler):
     server: _MeshHTTPServer
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Suppress noisy default stderr logging unless explicitly enabled
         if os.environ.get("COMBAIN_MESH_DEBUG") == "1":
             super().log_message(format, *args)
+
+    def _send_bytes(
+        self,
+        status_code: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status_code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
 
     def _send_json(
         self,
@@ -493,15 +1202,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_bytes(status_code, body, "application/json; charset=utf-8", extra_headers)
 
     def _send_text(
         self,
@@ -509,28 +1210,132 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         text: str,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        body = text.encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_bytes(status_code, text.encode("utf-8"), "text/plain; charset=utf-8", extra_headers)
 
-    def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+    def _read_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes | None:
+        te_hdr = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        raw_len = self.headers.get("Content-Length")
+
+        if te_hdr:
+            if raw_len is not None:
+                # RFC 9112 §6.3: reject ambiguous CL + TE framing (request smuggling defense)
+                self.close_connection = True
+                self._send_json(400, {"error": "ambiguous_body_framing"})
+                return None
+            if "chunked" not in [p.strip() for p in te_hdr.split(",")]:
+                self.close_connection = True
+                self._send_json(400, {"error": "unsupported_transfer_encoding"})
+                return None
+            return self._read_chunked_body(max_bytes)
+
+        if not raw_len:
             return b""
-        return self.rfile.read(length)
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            self._send_json(400, {"error": "invalid_content_length"})
+            return None
+        if length < 0:
+            self.close_connection = True
+            self._send_json(400, {"error": "invalid_content_length"})
+            return None
+        if length > max_bytes:
+            self.close_connection = True
+            self._send_json(413, {"error": "payload_too_large"})
+            return None
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            self._send_json(400, {"error": "truncated_body"})
+            return None
+        return data
+
+    def _read_chunked_body(self, max_bytes: int) -> bytes | None:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            size_line = self.rfile.readline(256)
+            if not size_line or not size_line.endswith(b"\n") or len(size_line) >= 256:
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+            size_token = size_line.strip().split(b";", 1)[0].strip()
+            if not size_token:
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+            try:
+                chunk_size = int(size_token, 16)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+            if chunk_size < 0:
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+
+            if chunk_size == 0:
+                # Consume optional trailer headers up to blank CRLF/LF line (max 16 lines)
+                for _ in range(16):
+                    trailer = self.rfile.readline(1024)
+                    if not trailer:
+                        self.close_connection = True
+                        self._send_json(400, {"error": "malformed_chunked_body"})
+                        return None
+                    if trailer in (b"\r\n", b"\n"):
+                        return b"".join(chunks)
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+
+            if total + chunk_size > max_bytes:
+                self.close_connection = True
+                self._send_json(413, {"error": "payload_too_large"})
+                return None
+
+            chunk_data = self.rfile.read(chunk_size)
+            if len(chunk_data) != chunk_size:
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+
+            crlf = self.rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                self.close_connection = True
+                self._send_json(400, {"error": "malformed_chunked_body"})
+                return None
+
+            chunks.append(chunk_data)
+            total += chunk_size
 
     def _client_ip(self) -> str:
-        xff = self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP")
-        if xff:
-            return xff.split(",")[0].strip()
-        return str(self.client_address[0])
+        peer_ip = str(self.client_address[0])
+        if not self.server.is_peer_listener and peer_ip in ("127.0.0.1", "::1"):
+            real_hdr = (self.headers.get("X-Real-IP") or "").strip()
+            if not real_hdr:
+                xff = (self.headers.get("X-Forwarded-For") or "").strip()
+                if xff:
+                    real_hdr = xff.split(",")[0].strip()
+            if real_hdr:
+                try:
+                    return ipaddress.ip_address(real_hdr).compressed
+                except ValueError:
+                    pass
+        return peer_ip
+
+    def _is_proxied_external(self) -> bool:
+        return bool(self.headers.get("X-Combain-Tls-Port") or self.headers.get("X-Real-IP"))
+
+    def _tls_port(self) -> str:
+        return (self.headers.get("X-Combain-Tls-Port") or "").strip()
+
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        return proto == "https" or bool(self._tls_port())
 
     def _verify_peer_hmac(self, method: str, path: str, body: bytes) -> bool:
         sig = self.headers.get("X-Mesh-Sig")
@@ -545,19 +1350,47 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             max_skew_sec=self.server.max_skew_sec,
         )
 
+    def _check_client_auth_rate_limit(self, ip_str: str, username: str = "") -> bool:
+        ctx = self.server.ctx
+        ip_key, subnet_key = _normalize_rate_limit_ip_bucket(ip_str)
+        if ctx.ip_failures.is_limited(ip_key, max_failures=10, window_sec=300.0):
+            return True
+        if subnet_key != ip_key and ctx.subnet_failures.is_limited(subnet_key, max_failures=30, window_sec=300.0):
+            return True
+        if username and ctx.user_failures.is_limited(username.lower(), max_failures=8, window_sec=300.0):
+            return True
+        return False
+
+    def _record_client_auth_failure(self, ip_str: str, username: str = "") -> None:
+        ctx = self.server.ctx
+        ip_key, subnet_key = _normalize_rate_limit_ip_bucket(ip_str)
+        ctx.ip_failures.record_failure(ip_key, window_sec=300.0)
+        if subnet_key != ip_key:
+            ctx.subnet_failures.record_failure(subnet_key, window_sec=300.0)
+        if username:
+            ctx.user_failures.record_failure(username.lower()[:64], window_sec=300.0)
+
+    def _resolve_request_device_name(self, explicit_name: str | None = None) -> str:
+        raw = explicit_name if explicit_name is not None else self.headers.get("X-Device-Name")
+        if raw:
+            return sanitize_device_name(raw)
+        return infer_device_name_from_ua(self.headers.get("User-Agent"))
+
     def _authenticate_client(
         self,
         sub_token: str,
         hwid: str,
+        device_name: str = "",
     ) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None]:
-        """
-        Validate client token, enabled state, expiration, and optional HWID device limit.
-
-        Returns `(user, used_devices, error_response_tuple_or_none)`.
-        """
+        """Validate client token, enabled state, expiration, and optional HWID device limit."""
         clean_token = (sub_token or "").strip()
         if not clean_token:
             return None, 0, {"status": 401, "body": {"error": "missing_token"}}
+
+        try:
+            clean_hwid = validate_hwid(hwid)
+        except ValueError:
+            return None, 0, {"status": 400, "body": {"error": "invalid_hwid"}}
 
         user = self.server.db.get_user_by_token(clean_token)
         if not user:
@@ -571,15 +1404,17 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             return None, 0, {"status": 403, "body": {"error": "user_expired", "expires_at": exp}}
 
         max_dev = int(user.get("max_devices") or 0)
-        clean_hwid = (hwid or "").strip()
         if clean_hwid:
             allowed, used, changed = self.server.db.register_or_check_device(
                 user["user_id"],
                 clean_hwid,
                 last_ip=self._client_ip(),
                 max_devices=max_dev,
+                device_name=device_name,
             )
             if not allowed:
+                can_rst = self.server.db.can_user_self_reset(user)
+                next_rst = int(user.get("last_self_reset_at") or 0) + SELF_RESET_COOLDOWN_MS
                 return (
                     None,
                     used,
@@ -589,6 +1424,8 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                             "error": "device_limit_exceeded",
                             "max_devices": max_dev,
                             "used_devices": used,
+                            "can_self_reset_devices": can_rst,
+                            "self_reset_available_at": 0 if can_rst else next_rst,
                         },
                     },
                 )
@@ -598,6 +1435,178 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             used = self.server.db.count_active_devices(user["user_id"])
 
         return user, used, None
+
+    def _node_is_dns_capable(self, node: dict[str, Any], local_has_cascade: bool) -> bool:
+        role = str(node.get("role") or "exit")
+        if role == "exit":
+            return bool(int(node.get("dns_capable") if node.get("dns_capable") is not None else 1))
+        # ru_relay is Smart DNS capable ONLY when cascade to an online exit node is active
+        if str(node.get("node_id") or "") == self.server.local_node_id:
+            return local_has_cascade
+        return bool(int(node.get("dns_capable") or 0))
+
+    def _build_bootstrap_payload(self, user: dict[str, Any], used_devices: int) -> dict[str, Any]:
+        ctx = self.server.ctx
+        state_env = ctx.load_state_env()
+        local_spki = ctx.get_local_ip_spki_pin(state_env)
+        local_custom_dot = int(state_env.get("AGH_CUSTOM_DOT_PORT") or 0)
+        local_has_cascade = ctx.has_active_local_cascade()
+
+        healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
+        smart_dns: list[dict[str, Any]] = []
+        mirrors: list[Any] = []
+        ip_mirrors: list[dict[str, Any]] = []
+        primary_https_base = ""
+
+        for n in healthy:
+            nid = str(n["node_id"])
+            is_local = nid == self.server.local_node_id
+            base_dom = str(n.get("base_domain") or "").strip()
+            dns_dom = str(n.get("dns_domain") or "").strip() or base_dom
+            pub_ip = str(n.get("public_ip") or "").strip()
+            pub_ipv6 = str(n.get("public_ipv6") or "").strip()
+            role = str(n.get("role") or "exit")
+            cc = str(n.get("country_code") or "").strip().upper()
+            if not cc and role == "ru_relay":
+                cc = "RU"
+            spki_pin = str(n.get("ip_spki_pin") or "").strip() or (local_spki if is_local else "")
+            dot_port = int(n.get("custom_dot_port") or 0) or (local_custom_dot if is_local else 0)
+            dns_capable = self._node_is_dns_capable(n, local_has_cascade)
+
+            if base_dom:
+                dom_url = f"https://{base_dom}"
+                if dom_url not in mirrors:
+                    mirrors.append(dom_url)
+                if not primary_https_base:
+                    primary_https_base = dom_url
+
+            if pub_ip and spki_pin:
+                ip_entry: dict[str, Any] = {
+                    "type": "ip",
+                    "ip": pub_ip,
+                    "spki_pin": spki_pin,
+                    "node_id": nid,
+                }
+                if pub_ipv6:
+                    ip_entry["ipv6"] = pub_ipv6
+                ip_mirrors.append(ip_entry)
+
+            if dns_dom or pub_ip:
+                smart_dns.append(
+                    {
+                        "node_id": nid,
+                        "name": str(n.get("name") or ""),
+                        "role": role,
+                        "country_code": cc,
+                        "dns_capable": dns_capable,
+                        "ip": pub_ip,
+                        "ipv6": pub_ipv6,
+                        "doh": f"https://{dns_dom}/dns-query" if dns_dom else "",
+                        "dot": f"tls://{dns_dom}" if dns_dom else "",
+                        "dot_hostname": dns_dom,
+                        "custom_dot_port": dot_port,
+                    }
+                )
+
+        mirrors.extend(ip_mirrors)
+
+        if not primary_https_base:
+            cfg_dom = (state_env.get("BASE_DOMAIN") or "").strip()
+            cfg_ip = (state_env.get("SERVER_IP") or "").strip()
+            if cfg_dom:
+                primary_https_base = f"https://{cfg_dom}"
+            elif cfg_ip:
+                primary_https_base = f"https://{cfg_ip}"
+            else:
+                primary_https_base = f"http://127.0.0.1:{self.server.server_port}"
+
+        ios_urls: dict[str, str] = {}
+        primary_ios_url = ""
+        for entry in smart_dns:
+            if not entry["dns_capable"] or not entry["dot_hostname"]:
+                continue
+            nid = entry["node_id"]
+            ticket = create_mobileconfig_ticket(self.server.mesh_secret, user["user_id"], nid)
+            m_url = (
+                f"{primary_https_base}/api/v1/client/apple-doh.mobileconfig?"
+                + urllib.parse.urlencode({"ticket": ticket, "node": nid})
+            )
+            ios_urls[nid] = m_url
+            if not primary_ios_url:
+                primary_ios_url = m_url
+
+        telegram_info = self._build_telegram_info(state_env, healthy)
+        awg_uri = self._read_awg_vpn_uri()
+
+        sub_tok = user["sub_token"]
+        payload: dict[str, Any] = {
+            "account": {
+                "username": user["username"],
+                "expires_at": int(user["expires_at"]),
+                "max_devices": int(user["max_devices"]),
+                "used_devices": int(used_devices),
+                "enabled": bool(user["enabled"]),
+                "can_self_reset_devices": self.server.db.can_user_self_reset(user),
+            },
+            "smart_dns": smart_dns,
+            "mirrors": mirrors,
+            "sub_url": f"{primary_https_base}/u/{sub_tok}",
+            "sub_json_url": f"{primary_https_base}/u-json/{sub_tok}",
+            "ios_mobileconfig_url": primary_ios_url,
+            "ios_mobileconfig_urls": ios_urls,
+        }
+        if telegram_info:
+            payload["telegram"] = telegram_info
+        if awg_uri:
+            payload["awg_vpn_uri"] = awg_uri
+        return payload
+
+    def _build_telegram_info(
+        self,
+        state_env: dict[str, str],
+        healthy_nodes: list[dict[str, Any]],
+    ) -> dict[str, str] | None:
+        tg_host = (state_env.get("BASE_DOMAIN") or state_env.get("SERVER_IP") or "").strip()
+        if not tg_host:
+            for n in healthy_nodes:
+                if n["node_id"] == self.server.local_node_id:
+                    tg_host = str(n.get("base_domain") or n.get("public_ip") or "").strip()
+                    break
+        if not tg_host:
+            return None
+
+        out: dict[str, str] = {}
+        mtp_port = (state_env.get("MTPROTO_PORT") or "").strip()
+        mtp_sec = (state_env.get("MTPROTO_SECRET") or "").strip()
+        if mtp_port and mtp_sec and mtp_sec != "00000000000000000000000000000000":
+            out["mtproto_url"] = (
+                "tg://proxy?"
+                + urllib.parse.urlencode({"server": tg_host, "port": mtp_port, "secret": mtp_sec})
+            )
+
+        s5_port = (state_env.get("SOCKS5_PORT") or "").strip()
+        s5_user = (state_env.get("SOCKS5_USER") or "").strip()
+        s5_pass = (state_env.get("SOCKS5_PASS") or "").strip()
+        if s5_port and s5_user and s5_pass and s5_pass != "changeme":
+            out["socks5_url"] = (
+                "tg://socks?"
+                + urllib.parse.urlencode(
+                    {"server": tg_host, "port": s5_port, "user": s5_user, "pass": s5_pass}
+                )
+            )
+        return out or None
+
+    def _read_awg_vpn_uri(self) -> str | None:
+        for parent in (self.server.ctx.state_dir, self.server.db.db_path.parent):
+            cand = parent / "clients" / "awg_default.vpn"
+            if cand.is_file():
+                try:
+                    txt = cand.read_text(encoding="utf-8", errors="ignore").strip()
+                    if txt:
+                        return txt
+                except Exception:
+                    pass
+        return None
 
     def _sub_headers(self, user: dict[str, Any]) -> dict[str, str]:
         exp_sec = int(user.get("expires_at") or 0) // 1000
@@ -613,6 +1622,753 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         }
 
     # ------------------------------------------------------------------
+    # Client Login Handler (SCRAM-SHA-256-PLUS & Token)
+    # ------------------------------------------------------------------
+
+    def _handle_client_login(self, body: bytes) -> None:
+        try:
+            req = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(req, dict):
+                raise ValueError("not object")
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return
+
+        mode = str(req.get("mode") or "").strip().lower()
+        client_ip = self._client_ip()
+
+        if mode == "scram_init":
+            self._handle_scram_init(req, client_ip)
+            return
+        if mode == "scram_final":
+            self._handle_scram_final(req, client_ip)
+            return
+        if mode == "token":
+            self._handle_token_login(req, client_ip)
+            return
+
+        self._send_json(400, {"ok": False, "error": "unsupported_login_mode"})
+
+    def _handle_scram_init(self, req: dict[str, Any], client_ip: str) -> None:
+        raw_user = str(req.get("username") or "").strip().lower()
+        c_first = str(req.get("client_first_message") or "").strip()
+
+        if self._check_client_auth_rate_limit(client_ip, raw_user):
+            self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return
+
+        if not c_first.startswith(SCRAM_GS2_HEADER):
+            self._send_json(400, {"ok": False, "error": "channel_binding_required"})
+            return
+
+        c_bare = c_first[len(SCRAM_GS2_HEADER) :]
+        parts = c_bare.split(",")
+        if len(parts) < 2 or not parts[0].startswith("n=") or not parts[1].startswith("r="):
+            self._send_json(400, {"ok": False, "error": "malformed_scram_init"})
+            return
+
+        sasl_user = parts[0][2:].replace("=2C", ",").replace("=3D", "=").strip().lower()
+        client_nonce = parts[1][2:]
+        if len(client_nonce) < 12 or any(ord(ch) < 33 or ord(ch) > 126 for ch in client_nonce):
+            self._send_json(400, {"ok": False, "error": "invalid_client_nonce"})
+            return
+
+        lookup_user = raw_user or sasl_user
+        if self._check_client_auth_rate_limit(client_ip, lookup_user):
+            self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return
+
+        user = self.server.db.get_user_by_username(lookup_user) if lookup_user else None
+        is_dummy = True
+        salt_bytes = b""
+        iterations = SCRAM_DEFAULT_ITERATIONS
+        stored_key = b""
+        server_key = b""
+        user_id = ""
+
+        if user and int(user.get("deleted") or 0) == 0 and user.get("scram_verifier"):
+            try:
+                salt_bytes, iterations, stored_key, server_key = parse_scram_verifier(
+                    str(user["scram_verifier"])
+                )
+                user_id = str(user["user_id"])
+                is_dummy = False
+            except ValueError:
+                is_dummy = True
+
+        if is_dummy:
+            # Anti-enumeration deterministic salt & dummy keys so response + timing match real users
+            seed = (self.server.mesh_secret or "combain").encode("utf-8")
+            salt_bytes = hmac.new(seed, f"scram-salt:{lookup_user}".encode("utf-8"), hashlib.sha256).digest()[:16]
+            stored_key = hmac.new(seed, f"scram-stored:{lookup_user}".encode("utf-8"), hashlib.sha256).digest()
+            server_key = hmac.new(seed, f"scram-server:{lookup_user}".encode("utf-8"), hashlib.sha256).digest()
+            iterations = SCRAM_DEFAULT_ITERATIONS
+
+        server_nonce = to_base64url_nopad(os.urandom(18))
+        combined_nonce = f"{client_nonce}{server_nonce}"
+        salt_b64 = base64.b64encode(salt_bytes).decode("ascii")
+        server_first = f"r={combined_nonce},s={salt_b64},i={iterations}"
+
+        sid = self.server.ctx.scram_sessions.create(
+            {
+                "is_dummy": is_dummy,
+                "user_id": user_id,
+                "username": lookup_user,
+                "client_first_bare": c_bare,
+                "server_first": server_first,
+                "combined_nonce": combined_nonce,
+                "stored_key": stored_key,
+                "server_key": server_key,
+                "tls_port": self._tls_port() or "8443",
+            }
+        )
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "mode": "scram_challenge",
+                "scram_session_id": sid,
+                "server_first_message": server_first,
+            },
+        )
+
+    def _handle_scram_final(self, req: dict[str, Any], client_ip: str) -> None:
+        sid = str(req.get("scram_session_id") or "").strip()
+        c_final = str(req.get("client_final_message") or "").strip()
+
+        sess = self.server.ctx.scram_sessions.pop(sid)
+        if sess is None:
+            self._record_client_auth_failure(client_ip)
+            self._send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+
+        uname = str(sess.get("username") or "")
+        if self._check_client_auth_rate_limit(client_ip, uname):
+            self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return
+
+        tls_port = self._tls_port() or str(sess.get("tls_port") or "8443")
+        cert_der = self.server.ctx.get_tls_cert_der(tls_port)
+        if not cert_der:
+            self._send_json(500, {"ok": False, "error": "server_tls_cert_unavailable"})
+            return
+
+        proof_idx = c_final.rfind(",p=")
+        if proof_idx <= 0:
+            self._record_client_auth_failure(client_ip, uname)
+            self._send_json(400, {"ok": False, "error": "malformed_scram_final"})
+            return
+
+        c_final_no_proof = c_final[:proof_idx]
+        try:
+            client_proof = base64.b64decode(c_final[proof_idx + 3 :])
+        except Exception:
+            self._record_client_auth_failure(client_ip, uname)
+            self._send_json(400, {"ok": False, "error": "malformed_scram_proof"})
+            return
+
+        if len(client_proof) != 32:
+            self._record_client_auth_failure(client_ip, uname)
+            self._send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+
+        cb_data = hashlib.sha256(cert_der).digest()
+        expected_cbind = SCRAM_GS2_HEADER.encode("ascii") + cb_data
+        expected_no_proof = (
+            f"c={base64.b64encode(expected_cbind).decode('ascii')},r={sess['combined_nonce']}"
+        )
+
+        binding_ok = hmac.compare_digest(
+            c_final_no_proof.encode("utf-8"),
+            expected_no_proof.encode("utf-8"),
+        )
+
+        auth_msg_bytes = (
+            f"{sess['client_first_bare']},{sess['server_first']},{c_final_no_proof}".encode("utf-8")
+        )
+        stored_key: bytes = sess["stored_key"]
+        server_key: bytes = sess["server_key"]
+
+        client_sig = hmac.new(stored_key, auth_msg_bytes, hashlib.sha256).digest()
+        cand_client_key = bytes(a ^ b for a, b in zip(client_proof, client_sig))
+        cand_stored_key = hashlib.sha256(cand_client_key).digest()
+        proof_ok = hmac.compare_digest(cand_stored_key, stored_key)
+
+        if bool(sess["is_dummy"]) or not binding_ok or not proof_ok:
+            self._record_client_auth_failure(client_ip, uname)
+            self._send_json(
+                401,
+                {
+                    "ok": False,
+                    "error": "invalid_credentials",
+                    "message": "Неверный логин или код доступа",
+                },
+            )
+            return
+
+        user = self.server.db.get_user_by_id(str(sess["user_id"]))
+        if not user or int(user.get("deleted") or 0) != 0:
+            self._record_client_auth_failure(client_ip, uname)
+            self._send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+
+        server_sig = hmac.new(server_key, auth_msg_bytes, hashlib.sha256).digest()
+        server_final_msg = f"v={base64.b64encode(server_sig).decode('ascii')}"
+        self._finalize_authenticated_login(req, user, server_final_message=server_final_msg)
+
+    def _handle_token_login(self, req: dict[str, Any], client_ip: str) -> None:
+        if self._check_client_auth_rate_limit(client_ip):
+            self._send_json(429, {"ok": False, "error": "rate_limited"})
+            return
+
+        sub_tok = str(req.get("sub_token") or "").strip()
+        if not sub_tok:
+            self._record_client_auth_failure(client_ip)
+            self._send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+
+        user = self.server.db.get_user_by_token(sub_tok)
+        if not user:
+            self._record_client_auth_failure(client_ip)
+            self._send_json(401, {"ok": False, "error": "invalid_credentials"})
+            return
+
+        self._finalize_authenticated_login(req, user, server_final_message=None)
+
+    def _finalize_authenticated_login(
+        self,
+        req: dict[str, Any],
+        user: dict[str, Any],
+        *,
+        server_final_message: str | None,
+    ) -> None:
+        if int(user.get("enabled") or 0) != 1:
+            self._send_json(403, {"ok": False, "error": "user_disabled"})
+            return
+
+        exp = int(user.get("expires_at") or 0)
+        if exp > 0 and exp <= now_ms():
+            self._send_json(403, {"ok": False, "error": "user_expired", "expires_at": exp})
+            return
+
+        if bool(req.get("reset_devices")):
+            allowed_rst, _cnt, next_avail = self.server.db.perform_user_self_reset(user["user_id"])
+            if not allowed_rst:
+                self._send_json(
+                    429,
+                    {
+                        "ok": False,
+                        "error": "self_reset_cooldown",
+                        "can_self_reset_devices": False,
+                        "self_reset_available_at": next_avail,
+                        "message": "Самостоятельный сброс устройств доступен 1 раз в 7 дней.",
+                    },
+                )
+                return
+            user = self.server.db.get_user_by_id(user["user_id"]) or user
+            if self.server.sync_engine is not None:
+                self.server.sync_engine.trigger_sync_async()
+
+        raw_hwid = str(req.get("hwid") or self.headers.get("X-HWID") or "").strip()
+        dev_name = self._resolve_request_device_name(
+            str(req.get("device_name")) if req.get("device_name") is not None else None
+        )
+        authed_user, used_devices, err = self._authenticate_client(
+            user["sub_token"], raw_hwid, device_name=dev_name
+        )
+        if err is not None:
+            err_body = dict(err["body"])
+            err_body["ok"] = False
+            self._send_json(err["status"], err_body)
+            return
+        assert authed_user is not None
+
+        bootstrap = self._build_bootstrap_payload(authed_user, used_devices)
+        resp_body: dict[str, Any] = {
+            "ok": True,
+            "mode": "authenticated",
+            "sub_token": authed_user["sub_token"],
+            "bootstrap": bootstrap,
+        }
+        if server_final_message:
+            resp_body["server_final_message"] = server_final_message
+        self._send_json(200, resp_body)
+
+    # ------------------------------------------------------------------
+    # Web Admin Panel (`/<USERS_ADMIN_PATH>/*`)
+    # ------------------------------------------------------------------
+
+    def _admin_base_headers(self) -> dict[str, str]:
+        return {
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+        }
+
+    def _extract_admin_session(self) -> dict[str, Any] | None:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return None
+        jar = http_cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return None
+        for cname in ("__Host-combain_adm", "combain_adm"):
+            morsel = jar.get(cname)
+            if morsel and morsel.value:
+                sess = self.server.ctx.admin_sessions.get(morsel.value)
+                if sess:
+                    sess["cookie_token"] = morsel.value
+                    return sess
+        return None
+
+    def _require_admin_csrf(self) -> dict[str, Any] | None:
+        sess = self._extract_admin_session()
+        if not sess:
+            self._send_json(401, {"error": "unauthorized"}, self._admin_base_headers())
+            return None
+        csrf_hdr = (self.headers.get("X-CSRF-Token") or "").strip()
+        if not csrf_hdr or not hmac.compare_digest(csrf_hdr, str(sess["csrf"])):
+            self._send_json(403, {"error": "csrf_invalid"}, self._admin_base_headers())
+            return None
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip()
+        if origin and host:
+            parsed_origin = urllib.parse.urlsplit(origin)
+            if parsed_origin.netloc and parsed_origin.netloc.lower() != host.lower():
+                self._send_json(403, {"error": "origin_mismatch"}, self._admin_base_headers())
+                return None
+        return sess
+
+    def _handle_admin_get(self, sub_path: str) -> None:
+        headers = self._admin_base_headers()
+        if sub_path in ("", "/"):
+            nonce = secrets.token_urlsafe(16)
+            html_path = Path(__file__).resolve().parents[2] / "web" / "users_admin" / "index.html"
+            if not html_path.is_file():
+                self._send_json(500, {"error": "admin_template_missing"}, headers)
+                return
+            html = html_path.read_text(encoding="utf-8").replace("__CSP_NONCE__", nonce)
+            headers["Content-Security-Policy"] = (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            )
+            self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8", headers)
+            return
+
+        if sub_path == "/api/session":
+            sess = self._extract_admin_session()
+            if not sess:
+                self._send_json(200, {"authenticated": False}, headers)
+            else:
+                self._send_json(
+                    200,
+                    {
+                        "authenticated": True,
+                        "admin_user": sess["user"],
+                        "csrf_token": sess["csrf"],
+                    },
+                    headers,
+                )
+            return
+
+        if sub_path == "/api/overview":
+            sess = self._extract_admin_session()
+            if not sess:
+                self._send_json(401, {"error": "unauthorized"}, headers)
+                return
+            self._send_json(200, self._build_admin_overview(), headers)
+            return
+
+        self._send_json(404, {"error": "not_found"}, headers)
+
+    def _handle_admin_post(self, sub_path: str, body: bytes) -> None:
+        headers = self._admin_base_headers()
+
+        if sub_path == "/api/login":
+            client_ip = self._client_ip()
+            ip_key, _ = _normalize_rate_limit_ip_bucket(client_ip)
+            if self.server.ctx.admin_ip_failures.is_limited(ip_key, max_failures=5, window_sec=900.0):
+                self._send_json(429, {"ok": False, "error": "rate_limited"}, headers)
+                return
+
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid_json"}, headers)
+                return
+
+            in_user = str(data.get("username") or "").strip()
+            in_pass = str(data.get("password") or "").strip()
+            exp_user, exp_pass = self.server.ctx.resolve_admin_credentials()
+
+            if not exp_pass:
+                self._send_json(503, {"ok": False, "error": "admin_password_not_configured"}, headers)
+                return
+
+            u_ok = hmac.compare_digest(in_user.encode("utf-8"), exp_user.encode("utf-8"))
+            p_ok = hmac.compare_digest(in_pass.encode("utf-8"), exp_pass.encode("utf-8"))
+
+            if not (u_ok and p_ok):
+                with self.server.ctx.admin_fail_mutex:
+                    if self.server.ctx.admin_fail_delay_sec > 0:
+                        time.sleep(self.server.ctx.admin_fail_delay_sec)
+                self.server.ctx.admin_ip_failures.record_failure(ip_key, window_sec=900.0)
+                self._send_json(401, {"ok": False, "error": "invalid_credentials"}, headers)
+                return
+
+            self.server.ctx.admin_ip_failures.clear(ip_key)
+            tok, csrf = self.server.ctx.admin_sessions.create(exp_user)
+            if self._is_https_request():
+                cookie_hdr = (
+                    f"__Host-combain_adm={tok}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SEC}"
+                )
+            else:
+                cookie_hdr = (
+                    f"combain_adm={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SEC}"
+                )
+            headers["Set-Cookie"] = cookie_hdr
+            self._send_json(200, {"ok": True, "csrf_token": csrf, "admin_user": exp_user}, headers)
+            return
+
+        sess = self._require_admin_csrf()
+        if not sess:
+            return
+
+        if sub_path == "/api/logout":
+            self.server.ctx.admin_sessions.delete(sess.get("cookie_token"))
+            cname = "__Host-combain_adm" if self._is_https_request() else "combain_adm"
+            sec = " Secure;" if self._is_https_request() else ""
+            headers["Set-Cookie"] = f"{cname}=; Path=/;{sec} HttpOnly; SameSite=Strict; Max-Age=0"
+            self._send_json(200, {"ok": True}, headers)
+            return
+
+        if sub_path == "/api/sync-now":
+            peers_res: dict[str, bool] = {}
+            xui_cnt = 0
+            if self.server.sync_engine is not None:
+                peers_res = self.server.sync_engine.sync_all_peers()
+                xui_cnt = self.server.sync_engine.sync_xui()
+            self._send_json(200, {"ok": True, "peers": peers_res, "xui_users": xui_cnt}, headers)
+            return
+
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("not dict")
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "invalid_json"}, headers)
+            return
+
+        if sub_path == "/api/users":
+            self._handle_admin_create_user(data, headers)
+            return
+
+        if sub_path == "/api/users/action":
+            self._handle_admin_user_action(data, headers)
+            return
+
+        self._send_json(404, {"error": "not_found"}, headers)
+
+    def _admin_host_and_spki(self) -> tuple[str, str, str]:
+        """Return `(connect_host, https_base_url, spki_pin_for_uri)`."""
+        state_env = self.server.ctx.load_state_env()
+        spki = self.server.ctx.get_local_ip_spki_pin(state_env)
+        base_dom = (state_env.get("BASE_DOMAIN") or "").strip()
+        pub_ip = (state_env.get("SERVER_IP") or "").strip()
+
+        if self.server.local_node_id:
+            ln = self.server.db.get_node(self.server.local_node_id)
+            if ln:
+                base_dom = base_dom or str(ln.get("base_domain") or "").strip()
+                pub_ip = pub_ip or str(ln.get("public_ip") or "").strip()
+                spki = spki or str(ln.get("ip_spki_pin") or "").strip()
+
+        if not base_dom:
+            for n in self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id):
+                if n.get("base_domain"):
+                    base_dom = str(n["base_domain"]).strip()
+                    break
+
+        host = base_dom or pub_ip or "127.0.0.1"
+        https_base = f"https://{host}"
+        uri_spki = spki if (not base_dom and spki) else ""
+        return host, https_base, uri_spki
+
+    def _serialize_admin_user(
+        self,
+        user: dict[str, Any],
+        *,
+        host: str,
+        https_base: str,
+        uri_spki: str,
+        one_time_code: str | None = None,
+    ) -> dict[str, Any]:
+        devs = self.server.db.list_user_devices(user["user_id"], include_deleted=False)
+        sub_tok = str(user["sub_token"])
+        sub_json_url = f"{https_base}/u-json/{sub_tok}"
+        sub_url = f"{https_base}/u/{sub_tok}"
+        tok_uri = build_comb_uri(host=host, sub_token=sub_tok, spki_pin=uri_spki)
+
+        cred_uri = (
+            build_comb_uri(
+                host=host,
+                username=user["username"],
+                access_code=one_time_code,
+                spki_pin=uri_spki,
+            )
+            if one_time_code
+            else None
+        )
+        card = format_telegram_access_card(
+            username=user["username"],
+            comb_uri=cred_uri or tok_uri,
+            sub_json_url=sub_json_url,
+            access_code=one_time_code,
+            server_host=host if one_time_code else "",
+        )
+
+        out: dict[str, Any] = {
+            "user_id": user["user_id"],
+            "username": user["username"],
+            "max_devices": int(user["max_devices"]),
+            "used_devices": len(devs),
+            "expires_at": int(user["expires_at"]),
+            "enabled": bool(user["enabled"]),
+            "note": user.get("note") or "",
+            "updated_at": int(user["updated_at"]),
+            "has_password": bool(user.get("scram_verifier")),
+            "comb_token_uri": tok_uri,
+            "sub_url": sub_url,
+            "sub_json_url": sub_json_url,
+            "telegram_card": card,
+            "devices": [
+                {
+                    "hwid": d["hwid"],
+                    "device_name": d.get("device_name") or "",
+                    "last_ip": d.get("last_ip") or "",
+                    "last_seen": int(d.get("last_seen") or 0),
+                }
+                for d in devs
+            ],
+        }
+        if one_time_code:
+            out["access_code"] = one_time_code
+            out["comb_cred_uri"] = cred_uri
+        return out
+
+    def _build_admin_overview(self) -> dict[str, Any]:
+        host, https_base, uri_spki = self._admin_host_and_spki()
+        local_has_cascade = self.server.ctx.has_active_local_cascade()
+        nodes_out = []
+        for n in self.server.db.list_nodes(include_deleted=False):
+            nodes_out.append(
+                {
+                    "node_id": n["node_id"],
+                    "name": n["name"],
+                    "role": n["role"],
+                    "country_code": n.get("country_code") or ("RU" if n["role"] == "ru_relay" else ""),
+                    "status": "online" if n["node_id"] == self.server.local_node_id else n["status"],
+                    "public_ip": n["public_ip"],
+                    "base_domain": n["base_domain"],
+                    "last_seen": int(n["last_seen"]),
+                    "dns_capable": self._node_is_dns_capable(n, local_has_cascade),
+                }
+            )
+
+        users_out = [
+            self._serialize_admin_user(u, host=host, https_base=https_base, uri_spki=uri_spki)
+            for u in self.server.db.list_users(include_deleted=False)
+        ]
+        return {
+            "server": {
+                "host": host,
+                "https_base": https_base,
+                "local_node_id": self.server.local_node_id,
+                "next_suggested_code": generate_access_code(),
+            },
+            "nodes": nodes_out,
+            "users": users_out,
+        }
+
+    def _trigger_post_admin_sync(self) -> None:
+        if self.server.sync_engine is not None:
+            self.server.sync_engine.sync_xui()
+            self.server.sync_engine.trigger_sync_async()
+
+    def _handle_admin_create_user(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        raw_uname = str(data.get("username") or "").strip()
+        raw_code = str(data.get("access_code") or "").strip()
+        code = raw_code or generate_access_code()
+        if len(normalize_access_code(code)) < 8:
+            self._send_json(
+                400,
+                {"ok": False, "error": "weak_access_code", "message": "Код должен быть не короче 8 символов."},
+                headers,
+            )
+            return
+
+        max_dev = max(1, min(100, int(data.get("max_devices") or 3)))
+        days = max(0, int(data.get("days") or 0))
+        note = str(data.get("note") or "")
+
+        try:
+            user = self.server.db.create_user(
+                username=raw_uname,
+                access_code=code,
+                max_devices=max_dev,
+                days=days if days > 0 else None,
+                note=note,
+            )
+        except sqlite3.IntegrityError:
+            self._send_json(
+                409,
+                {"ok": False, "error": "user_exists", "message": "Пользователь с таким логином уже существует."},
+                headers,
+            )
+            return
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "invalid_username", "message": str(exc)}, headers)
+            return
+
+        self._trigger_post_admin_sync()
+        host, https_base, uri_spki = self._admin_host_and_spki()
+        serialized = self._serialize_admin_user(
+            user,
+            host=host,
+            https_base=https_base,
+            uri_spki=uri_spki,
+            one_time_code=code,
+        )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "user": serialized,
+                "next_suggested_code": generate_access_code(),
+            },
+            headers,
+        )
+
+    def _handle_admin_user_action(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        target = str(data.get("username") or data.get("user_id") or "").strip()
+        action = str(data.get("action") or "").strip()
+        if not target or not action:
+            self._send_json(400, {"ok": False, "error": "missing_params"}, headers)
+            return
+
+        host, https_base, uri_spki = self._admin_host_and_spki()
+
+        if action == "toggle_enabled":
+            en = bool(data.get("enabled"))
+            u = self.server.db.set_user_enabled(target, en)
+            if not u:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(
+                200,
+                {"ok": True, "user": self._serialize_admin_user(u, host=host, https_base=https_base, uri_spki=uri_spki)},
+                headers,
+            )
+            return
+
+        if action == "extend":
+            days = max(1, min(3650, int(data.get("days") or 30)))
+            u = self.server.db.extend_user(target, days)
+            if not u:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(
+                200,
+                {"ok": True, "user": self._serialize_admin_user(u, host=host, https_base=https_base, uri_spki=uri_spki)},
+                headers,
+            )
+            return
+
+        if action == "reset_devices":
+            u = self.server.db.get_user_by_username(target) or self.server.db.get_user_by_id(target)
+            if not u:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            cnt = self.server.db.reset_user_devices(u["user_id"])
+            if self.server.sync_engine is not None:
+                self.server.sync_engine.trigger_sync_async()
+            u_fresh = self.server.db.get_user_by_id(u["user_id"]) or u
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "devices_reset": cnt,
+                    "user": self._serialize_admin_user(u_fresh, host=host, https_base=https_base, uri_spki=uri_spki),
+                },
+                headers,
+            )
+            return
+
+        if action == "delete_device":
+            hwid = str(data.get("hwid") or "").strip()
+            u = self.server.db.get_user_by_username(target) or self.server.db.get_user_by_id(target)
+            if not u:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            deleted = self.server.db.delete_user_device(u["user_id"], hwid)
+            if deleted and self.server.sync_engine is not None:
+                self.server.sync_engine.trigger_sync_async()
+            u_fresh = self.server.db.get_user_by_id(u["user_id"]) or u
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "deleted": deleted,
+                    "user": self._serialize_admin_user(u_fresh, host=host, https_base=https_base, uri_spki=uri_spki),
+                },
+                headers,
+            )
+            return
+
+        if action == "rotate":
+            res = self.server.db.rotate_user_credentials(
+                target,
+                rotate_uuid=bool(data.get("rotate_uuid")),
+            )
+            if not res:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            u_rot, new_code, dev_cnt = res
+            self._trigger_post_admin_sync()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "devices_reset": dev_cnt,
+                    "user": self._serialize_admin_user(
+                        u_rot,
+                        host=host,
+                        https_base=https_base,
+                        uri_spki=uri_spki,
+                        one_time_code=new_code,
+                    ),
+                },
+                headers,
+            )
+            return
+
+        if action == "delete":
+            u = self.server.db.delete_user(target)
+            if not u:
+                self._send_json(404, {"ok": False, "error": "user_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(200, {"ok": True}, headers)
+            return
+
+        self._send_json(400, {"ok": False, "error": "unknown_action"}, headers)
+
+    # ------------------------------------------------------------------
     # HTTP verbs
     # ------------------------------------------------------------------
 
@@ -621,7 +2377,16 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = dict(urllib.parse.parse_qsl(parsed.query))
 
+        # Port 8445 (bare IP synthetic SNI) strictly permits ONLY POST /api/v1/client/login
+        if self._tls_port() == "8445":
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        # Peer-only mesh endpoints are never reachable via Nginx external proxy
         if path == "/mesh/health":
+            if self._is_proxied_external():
+                self._send_json(404, {"error": "not_found"})
+                return
             if not self._verify_peer_hmac("GET", path, b""):
                 self._send_json(401, {"error": "unauthorized"})
                 return
@@ -641,65 +2406,115 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/v1/client/bootstrap":
-            token = self.headers.get("X-Sub-Token") or qs.get("token", "")
-            hwid = self.headers.get("X-HWID") or qs.get("hwid", "")
-            user, used_devices, err = self._authenticate_client(token, hwid)
-            if err is not None:
-                self._send_json(err["status"], err["body"])
-                return
-            assert user is not None
+        if self.server.is_peer_listener:
+            self._send_json(404, {"error": "not_found"})
+            return
 
-            healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
-            smart_dns: list[dict[str, Any]] = []
-            mirrors: list[str] = []
-            for n in healthy:
-                base_dom = str(n.get("base_domain") or "").strip()
-                dns_dom = str(n.get("dns_domain") or "").strip() or base_dom
-                pub_ip = str(n.get("public_ip") or "").strip()
-                if base_dom:
-                    mirrors.append(f"https://{base_dom}")
-                if dns_dom or pub_ip:
-                    smart_dns.append(
-                        {
-                            "node_id": n["node_id"],
-                            "name": n["name"],
-                            "role": n["role"],
-                            "doh": f"https://{dns_dom}/dns-query" if dns_dom else "",
-                            "dot": f"tls://{dns_dom}" if dns_dom else "",
-                            "ip": pub_ip,
-                        }
-                    )
-
-            if mirrors:
-                primary_base = mirrors[0]
-            else:
-                host_hdr = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"
-                primary_base = f"http://{host_hdr}"
-
-            sub_tok = user["sub_token"]
-            self._send_json(
+        if path == "/go":
+            nonce = secrets.token_urlsafe(16)
+            html = _GO_LAUNCH_HTML.replace("__CSP_NONCE__", nonce)
+            self._send_bytes(
                 200,
+                html.encode("utf-8"),
+                "text/html; charset=utf-8",
                 {
-                    "account": {
-                        "username": user["username"],
-                        "expires_at": int(user["expires_at"]),
-                        "max_devices": int(user["max_devices"]),
-                        "used_devices": int(used_devices),
-                        "enabled": bool(user["enabled"]),
-                    },
-                    "smart_dns": smart_dns,
-                    "mirrors": mirrors,
-                    "sub_url": f"{primary_base}/u/{sub_tok}",
-                    "sub_json_url": f"{primary_base}/u-json/{sub_tok}",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Frame-Options": "DENY",
+                    "Content-Security-Policy": (
+                        f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                        "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+                    ),
                 },
             )
             return
 
-        if path.startswith("/u-json/"):
-            token = urllib.parse.unquote(path[len("/u-json/"):]).strip("/")
+        if path == "/api/v1/client/bootstrap":
+            token = self.headers.get("X-Sub-Token") or qs.get("token", "")
             hwid = self.headers.get("X-HWID") or qs.get("hwid", "")
-            user, _used, err = self._authenticate_client(token, hwid)
+            dev_name = self._resolve_request_device_name()
+            user, used_devices, err = self._authenticate_client(token, hwid, device_name=dev_name)
+            if err is not None:
+                self._send_json(err["status"], err["body"])
+                return
+            assert user is not None
+            self._send_json(200, self._build_bootstrap_payload(user, used_devices))
+            return
+
+        if path == "/api/v1/client/apple-doh.mobileconfig":
+            ticket = qs.get("ticket", "")
+            req_node_id = qs.get("node", "")
+            user = None
+            if ticket:
+                verified = verify_mobileconfig_ticket(self.server.mesh_secret, ticket)
+                if not verified:
+                    self._send_json(401, {"error": "invalid_or_expired_ticket"})
+                    return
+                uid, ticket_node_id = verified
+                req_node_id = req_node_id or ticket_node_id
+                cand_user = self.server.db.get_user_by_id(uid)
+                if (
+                    not cand_user
+                    or int(cand_user.get("deleted") or 0) != 0
+                    or int(cand_user.get("enabled") or 0) != 1
+                ):
+                    self._send_json(403, {"error": "user_disabled"})
+                    return
+                exp = int(cand_user.get("expires_at") or 0)
+                if exp > 0 and exp <= now_ms():
+                    self._send_json(403, {"error": "user_expired"})
+                    return
+                user = cand_user
+            else:
+                tok = self.headers.get("X-Sub-Token") or qs.get("token", "")
+                user, _u, err = self._authenticate_client(tok, "")
+                if err is not None:
+                    self._send_json(err["status"], err["body"])
+                    return
+
+            assert user is not None
+            local_has_cascade = self.server.ctx.has_active_local_cascade()
+            healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
+            target_node: dict[str, Any] | None = None
+            for n in healthy:
+                if not self._node_is_dns_capable(n, local_has_cascade):
+                    continue
+                if req_node_id and n["node_id"] == req_node_id:
+                    target_node = n
+                    break
+                if target_node is None:
+                    target_node = n
+
+            if target_node is None:
+                self._send_json(404, {"error": "no_dns_capable_node"})
+                return
+
+            base_dom = str(target_node.get("base_domain") or "").strip()
+            dns_dom = str(target_node.get("dns_domain") or "").strip() or base_dom
+            if not dns_dom:
+                self._send_json(404, {"error": "dns_domain_not_configured"})
+                return
+
+            sign_dir = self.server.ctx.letsencrypt_live_dir / base_dom if base_dom else None
+            mcfg_bytes = build_apple_doh_mobileconfig(
+                dns_domain=dns_dom,
+                node_name=str(target_node.get("name") or dns_dom),
+                public_ip=str(target_node.get("public_ip") or ""),
+                public_ipv6=str(target_node.get("public_ipv6") or ""),
+                sign_cert_dir=sign_dir,
+            )
+            self._send_bytes(
+                200,
+                mcfg_bytes,
+                "application/x-apple-aspen-config",
+                {"Content-Disposition": 'attachment; filename="combain-dns.mobileconfig"'},
+            )
+            return
+
+        if path.startswith("/u-json/"):
+            token = urllib.parse.unquote(path[len("/u-json/") :]).strip("/")
+            hwid = self.headers.get("X-HWID") or qs.get("hwid", "")
+            dev_name = self._resolve_request_device_name()
+            user, _used, err = self._authenticate_client(token, hwid, device_name=dev_name)
             if err is not None:
                 self._send_json(err["status"], err["body"])
                 return
@@ -710,9 +2525,10 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/u/"):
-            token = urllib.parse.unquote(path[len("/u/"):]).strip("/")
+            token = urllib.parse.unquote(path[len("/u/") :]).strip("/")
             hwid = self.headers.get("X-HWID") or qs.get("hwid", "")
-            user, _used, err = self._authenticate_client(token, hwid)
+            dev_name = self._resolve_request_device_name()
+            user, _used, err = self._authenticate_client(token, hwid, device_name=dev_name)
             if err is not None:
                 self._send_json(err["status"], err["body"])
                 return
@@ -722,14 +2538,29 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             self._send_text(200, b64_payload, extra_headers=self._sub_headers(user))
             return
 
+        admin_prefix = self.server.ctx.resolve_users_admin_path()
+        if admin_prefix and (path == f"/{admin_prefix}" or path.startswith(f"/{admin_prefix}/")):
+            sub_path = path[len(admin_prefix) + 1 :]
+            self._handle_admin_get(sub_path)
+            return
+
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        body = self._read_body()
+
+        if self._tls_port() == "8445" and path != "/api/v1/client/login":
+            self._send_json(404, {"error": "not_found"})
+            return
 
         if path == "/mesh/sync":
+            if self._is_proxied_external():
+                self._send_json(404, {"error": "not_found"})
+                return
+            body = self._read_body(max_bytes=MAX_MESH_SYNC_BODY_BYTES)
+            if body is None:
+                return
             if not self._verify_peer_hmac("POST", path, body):
                 self._send_json(401, {"error": "unauthorized"})
                 return
@@ -765,15 +2596,22 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/mesh/update":
+            if self._is_proxied_external():
+                self._send_json(404, {"error": "not_found"})
+                return
+            body = self._read_body()
+            if body is None:
+                return
             if not self._verify_peer_hmac("POST", path, body):
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            import shutil
-            import subprocess
 
             combain_bin = shutil.which("combain") or "/usr/local/bin/combain"
             if not os.path.exists(combain_bin):
-                self._send_json(200, {"ok": False, "node_id": self.server.local_node_id, "error": "combain_not_found"})
+                self._send_json(
+                    200,
+                    {"ok": False, "node_id": self.server.local_node_id, "error": "combain_not_found"},
+                )
                 return
             try:
                 subprocess.Popen(
@@ -785,6 +2623,24 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "node_id": self.server.local_node_id, "started": True})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "node_id": self.server.local_node_id, "error": str(exc)})
+            return
+
+        if self.server.is_peer_listener:
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        body = self._read_body(max_bytes=MAX_JSON_BODY_BYTES)
+        if body is None:
+            return
+
+        if path == "/api/v1/client/login":
+            self._handle_client_login(body)
+            return
+
+        admin_prefix = self.server.ctx.resolve_users_admin_path()
+        if admin_prefix and path.startswith(f"/{admin_prefix}/"):
+            sub_path = path[len(admin_prefix) + 1 :]
+            self._handle_admin_post(sub_path, body)
             return
 
         self._send_json(404, {"error": "not_found"})
@@ -804,6 +2660,13 @@ class MeshAPIServer:
         mesh_bind_host: str | None = None,
         sync_engine: MeshSyncEngine | None = None,
         max_skew_sec: int = DEFAULT_MAX_SKEW_SEC,
+        state_dir: Path | None = None,
+        users_admin_path: str | None = None,
+        admin_username: str | None = None,
+        admin_password: str | None = None,
+        tls_cert_der_by_port: dict[str, bytes] | None = None,
+        letsencrypt_live_dir: Path | None = None,
+        admin_fail_delay_sec: float = 0.25,
     ) -> None:
         self.db = db
         self.local_node_id = local_node_id
@@ -813,6 +2676,20 @@ class MeshAPIServer:
         self.mesh_bind_host = (mesh_bind_host or "").strip() or None
         self.sync_engine = sync_engine
         self.max_skew_sec = int(max_skew_sec)
+        self.ctx = _SharedApiContext(
+            db=db,
+            local_node_id=local_node_id,
+            mesh_secret=mesh_secret,
+            sync_engine=sync_engine,
+            max_skew_sec=max_skew_sec,
+            state_dir=state_dir,
+            users_admin_path=users_admin_path,
+            admin_username=admin_username,
+            admin_password=admin_password,
+            tls_cert_der_by_port=tls_cert_der_by_port,
+            letsencrypt_live_dir=letsencrypt_live_dir,
+            admin_fail_delay_sec=admin_fail_delay_sec,
+        )
 
         self._servers: list[_MeshHTTPServer] = []
         self._threads: list[threading.Thread] = []
@@ -829,11 +2706,8 @@ class MeshAPIServer:
         primary = _MeshHTTPServer(
             (self.bind_host, self.port),
             MeshRequestHandler,
-            db=self.db,
-            local_node_id=self.local_node_id,
-            mesh_secret=self.mesh_secret,
-            sync_engine=self.sync_engine,
-            max_skew_sec=self.max_skew_sec,
+            ctx=self.ctx,
+            is_peer_listener=False,
         )
         self._servers.append(primary)
         bound_port = int(primary.server_address[1])
@@ -846,11 +2720,8 @@ class MeshAPIServer:
             secondary = _MeshHTTPServer(
                 (self.mesh_bind_host, bound_port),
                 MeshRequestHandler,
-                db=self.db,
-                local_node_id=self.local_node_id,
-                mesh_secret=self.mesh_secret,
-                sync_engine=self.sync_engine,
-                max_skew_sec=self.max_skew_sec,
+                ctx=self.ctx,
+                is_peer_listener=True,
             )
             self._servers.append(secondary)
 

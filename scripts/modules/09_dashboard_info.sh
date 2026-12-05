@@ -46,7 +46,7 @@ _qr_show_payload() {
 }
 
 _dashboard_prepare_context() {
-    state_load_silent
+    state_ensure_runtime_defaults
     if [[ -n "${BASE_DOMAIN:-}" && -n "${MAIN_CLIENT_UUID:-}" ]] && declare -f mod_xray_update_subscription >/dev/null 2>&1; then
         mod_xray_update_subscription >/dev/null 2>&1 || true
         state_load_silent
@@ -141,11 +141,31 @@ _dashboard_print_section() {
         echo "MTProto (App):      ${mtg_tg}"
         echo "SOCKS5 (Звонки):    ${socks_web}"
         echo "SOCKS5 (App):       ${socks_tg}"
+        echo ""
+    fi
+
+    if [[ "$section" == "all" || "$section" == "users" ]]; then
+        local users_adm_url="не задан"
+        if [[ "$base_dom" != "НЕ_ЗАДАН" && -n "${USERS_ADMIN_PATH:-}" ]]; then
+            users_adm_url="https://${base_dom}/${USERS_ADMIN_PATH}/"
+        fi
+        local adm_login="${PANEL_USER:-${AGH_USER:-admin}}"
+        local adm_pass="${PANEL_PASS:-${AGH_PASS:-не задан}}"
+        echo "--- [5] ВЕБ-АДМИНКА ПОЛЬЗОВАТЕЛЕЙ И WINDOWS-ПРИЛОЖЕНИЕ (comb://) ---"
+        echo "Веб-админка юзеров: ${users_adm_url}"
+        echo "Логин / Пароль:     ${adm_login} / ${adm_pass}"
+        echo "IP-Auth SPKI Пин:   ${IP_AUTH_SPKI_PIN:-не сгенерирован}"
+        echo "Быстрые команды:    comb users  |  comb user add <имя>  |  comb user reset <имя>"
+        if [[ -s "${STATE_DIR}/owner_access_card.txt" ]]; then
+            echo ""
+            echo "Стартовый профиль владельца (${STATE_DIR}/owner_access_card.txt):"
+            cat "${STATE_DIR}/owner_access_card.txt"
+        fi
     fi
 
     if [[ "$section" == "all" ]]; then
         echo "========================================================================"
-        echo "Памятка сохранена в ${STATE_DIR}/last_summary.txt. Меню: combain | QR-коды: combain qr"
+        echo "Памятка сохранена в ${STATE_DIR}/last_summary.txt. Меню: combain | Юзеры: comb users | QR: combain qr"
     fi
 }
 
@@ -170,18 +190,20 @@ mod_dashboard_info_menu() {
         echo " 2) Xray / 3x-ui (панель, подписки /sub и /sub-json, VLESS-ссылки, пути CDN)"
         echo " 3) AmneziaWG (AWG 3.1: порт, подсеть, .conf и vpn:// ссылка)"
         echo " 4) Telegram Proxy (MTProto Fake-TLS + SOCKS5)"
-        echo " 5) Показать всю сводку целиком"
-        echo " 6) QR-коды подключений (combain qr)"
+        echo " 5) Веб-админка пользователей и ключи Windows-клиента (comb://)"
+        echo " 6) Показать всю сводку целиком"
+        echo " 7) QR-коды подключений (combain qr)"
         echo " 0) Назад в главное меню"
-        read -rp "Выберите раздел [0-6]: " info_choice
+        read -rp "Выберите раздел [0-7]: " info_choice
         echo ""
         case "$info_choice" in
             1) _dashboard_print_section "dns" ;;
             2) _dashboard_print_section "xray" ;;
             3) _dashboard_print_section "awg" ;;
             4) _dashboard_print_section "tg" ;;
-            5) cat "$summary_file" ;;
-            6) mod_dashboard_qr_menu ;;
+            5) _dashboard_print_section "users" ;;
+            6) cat "$summary_file" ;;
+            7) mod_dashboard_qr_menu ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac

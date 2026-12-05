@@ -1,7 +1,18 @@
 # ==============================================================================
-# Server-Combain — Шаблон конфигурации Nginx (127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT})
+# Server-Combain — Шаблон конфигурации Nginx (127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT} + PROXY protocol)
 # Трафик поступает от sniproxy по 443 порту, сертификат берется из Let's Encrypt.
 # ==============================================================================
+
+# Безопасный ключ rate-limit: учитывает реальный IP клиента из PROXY protocol,
+# но не устраивает глобальный самобан 127.0.0.1 при локальных запросах без PROXY protocol.
+map $remote_addr $combain_limit_key {
+    127.0.0.1 "";
+    ::1       "";
+    default   $binary_remote_addr;
+}
+
+limit_req_zone $combain_limit_key zone=combain_api_limit:10m rate=10r/s;
+limit_req_zone $combain_limit_key zone=combain_login_limit:10m rate=5r/s;
 
 server {
     listen 80 default_server;
@@ -24,10 +35,13 @@ server {
 
 server {
     listen 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT} ssl;
+    listen 127.0.0.1:${NGINX_INTERNAL_PP_PORT} ssl proxy_protocol;
     http2 on;
     http2_max_concurrent_streams 256;
     keepalive_requests 10000;
     server_name ${BASE_DOMAIN} ${VK_CDN_DOMAIN} ${YA_CDN_DOMAIN};
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
     large_client_header_buffers 8 32k;
     tcp_nodelay on;
     keepalive_timeout 300s;
@@ -136,44 +150,102 @@ server {
         return 404;
     }
 
-    # --- Combain-Mesh API и персональные подписки пользователей (порт 22777 по умолчанию;
+    # --- Combain-Mesh API, Веб-админка пользователей и персональные подписки (порт 22777 по умолчанию;
     #     используется литерал 22777, т.к. envsubst в 02_ssl_nginx.sh подставляет явный список переменных) ---
-    location = /api/v1/client/bootstrap {
+    location = /api/v1/client/login {
+        access_log off;
+        limit_req zone=combain_login_limit burst=10 nodelay;
         proxy_pass http://127.0.0.1:22777;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
         proxy_set_header X-Sub-Token $http_x_sub_token;
         proxy_set_header X-HWID $http_x_hwid;
+        proxy_set_header X-Device-Name $http_x_device_name;
         proxy_read_timeout 15s;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
     }
 
-    location ^~ /u/ {
+    location ^~ /api/v1/client/ {
         access_log off;
+        limit_req zone=combain_api_limit burst=25 nodelay;
         proxy_pass http://127.0.0.1:22777;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
         proxy_set_header X-Sub-Token $http_x_sub_token;
         proxy_set_header X-HWID $http_x_hwid;
+        proxy_set_header X-Device-Name $http_x_device_name;
+        proxy_read_timeout 15s;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+
+    location = /go {
+        access_log off;
+        limit_req zone=combain_api_limit burst=20 nodelay;
+        proxy_pass http://127.0.0.1:22777;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
+        proxy_read_timeout 10s;
+    }
+
+    location = /${USERS_ADMIN_PATH} {
+        access_log off;
+        return 301 https://$host/${USERS_ADMIN_PATH}/;
+    }
+
+    location ^~ /${USERS_ADMIN_PATH}/ {
+        access_log off;
+        limit_req zone=combain_api_limit burst=30 nodelay;
+        proxy_pass http://127.0.0.1:22777;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
+        proxy_read_timeout 15s;
+    }
+
+    location ^~ /u/ {
+        access_log off;
+        limit_req zone=combain_api_limit burst=20 nodelay;
+        proxy_pass http://127.0.0.1:22777;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
+        proxy_set_header X-Sub-Token $http_x_sub_token;
+        proxy_set_header X-HWID $http_x_hwid;
+        proxy_set_header X-Device-Name $http_x_device_name;
         proxy_read_timeout 15s;
     }
 
     location ^~ /u-json/ {
         access_log off;
+        limit_req zone=combain_api_limit burst=20 nodelay;
         proxy_pass http://127.0.0.1:22777;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Combain-Tls-Port "8443";
         proxy_set_header X-Sub-Token $http_x_sub_token;
         proxy_set_header X-HWID $http_x_hwid;
+        proxy_set_header X-Device-Name $http_x_device_name;
         proxy_read_timeout 15s;
     }
 
@@ -232,10 +304,16 @@ server {
     location = /dns-query {
         proxy_pass https://127.0.0.1:${AGH_INTERNAL_HTTPS_PORT}/dns-query;
         proxy_ssl_verify off;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ${DNS_DOMAIN};
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
     }
 
     # --- Сайт-заглушка (NetPulse SpeedTest + карточный рогалик «Лапки и Руны») ---

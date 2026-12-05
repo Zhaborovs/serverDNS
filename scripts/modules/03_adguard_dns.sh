@@ -55,6 +55,10 @@ _agh_install_or_update_binary() {
     fi
 
     if [[ -x "$AGH_BIN" ]]; then
+        if [[ ! -f /etc/systemd/system/AdGuardHome.service ]]; then
+            "$AGH_BIN" -s install >/dev/null 2>&1 || true
+        fi
+        systemctl enable AdGuardHome >/dev/null 2>&1 || true
         log_ok "Бинарник AdGuard Home уже установлен в ${AGH_BIN}."
         return 0
     fi
@@ -68,6 +72,7 @@ _agh_install_or_update_binary() {
 
     chmod +x "$AGH_BIN"
     "$AGH_BIN" -s install >/dev/null 2>&1 || true
+    systemctl enable AdGuardHome >/dev/null 2>&1 || true
     log_ok "AdGuard Home установлен и зарегистрирован как сервис."
 }
 
@@ -79,7 +84,14 @@ _agh_stop_safe() {
 
 _agh_start_safe() {
     if [[ -x "$AGH_BIN" ]]; then
-        "$AGH_BIN" -s start >/dev/null 2>&1 || systemctl start AdGuardHome
+        systemctl enable AdGuardHome >/dev/null 2>&1 || true
+        "$AGH_BIN" -s start >/dev/null 2>&1 || systemctl restart AdGuardHome
+        sleep 1
+        local agh_https="${AGH_INTERNAL_HTTPS_PORT:-8444}"
+        if ! ss -tuln 2>/dev/null | grep -qE ":${agh_https}[[:space:]]"; then
+            log_warn "AdGuard Home не поднял внутренний DoH-порт ${agh_https}! Последние логи:"
+            journalctl -u AdGuardHome -n 15 --no-pager 2>/dev/null || true
+        fi
     fi
 }
 
@@ -122,6 +134,7 @@ mod_adguard_apply_geo_preset() {
     state_load_silent
     log_info "Применение пресета доменов к AdGuardHome.yaml..."
     _agh_stop_safe
+    _agh_sync_certs
     python3 "${PROJECT_ROOT}/scripts/py_helpers/agh_config_manager.py" apply-preset \
         --config "$AGH_CFG" \
         --preset "${PROJECT_ROOT}/config/presets/geo_domains.list" \

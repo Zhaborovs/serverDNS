@@ -29,12 +29,15 @@ table combain_sni {
 ${DNS_DOMAIN_RULES}
 
     # 2. Собственные домены сервера (Self-Steal Reality / заглушка / 3x-ui / CDN origin)
-    ^${BASE_DOMAIN_REGEX}$ 127.0.0.1:${BASE_DOMAIN_TARGET_PORT}
-    .*\.${BASE_DOMAIN_REGEX}$ 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT}
+    ^${BASE_DOMAIN_REGEX}$ 127.0.0.1:${BASE_DOMAIN_TARGET_PORT}${SNIPROXY_PP_SUFFIX}
+    .*\.${BASE_DOMAIN_REGEX}$ 127.0.0.1:${NGINX_TARGET_PORT}${SNIPROXY_PP_SUFFIX}
 
-    # 3. Домены белых списков (маскировка VLESS-Reality) -> Xray Reality
+    # 3. Синтетический псевдо-SNI для входа по голому IP без утечки BASE_DOMAIN сканерам
+${SYNTH_IP_AUTH_RULES}
+
+    # 4. Домены белых списков (маскировка VLESS-Reality) -> Xray Reality
 ${WHITELIST_SNI_RULES}
 
-    # 4. Домены обхода геоблокировок -> прозрачный проброс наружу
+    # 5. Домены обхода геоблокировок -> прозрачный проброс наружу (или каскадом на exit-ноду)
 ${GEO_DOMAIN_RULES}
 }

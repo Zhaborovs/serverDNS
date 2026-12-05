@@ -4,6 +4,8 @@
 # Использование:
 #   combain             — открыть интерактивное меню
 #   combain info        — вывести актуальную сводку настроек и ссылок
+#   combain users       — открыть меню пользователей и ключей Windows (comb://)
+#   combain user add X  — создать пользователя X за 1 секунду и вывести карточку ТГ
 #   combain qr          — открыть меню показа QR-кодов подключений
 #   combain mesh        — открыть меню кластера Combain-Mesh и пользователей
 #   combain change-ip   — запустить мастер быстрой смены IP
@@ -59,6 +61,7 @@ menu_full_install() {
     mod_xray_3xui_setup
     mod_amneziawg_setup
     mod_telegram_proxy_setup
+    mod_mesh_ensure_standalone_ready
     mod_dashboard_save_summary
 }
 
@@ -200,11 +203,12 @@ interactive_loop() {
         echo " 6. Сводка настроек, ссылок и доступов (подменю: DNS / Xray / AWG / TG)"
         echo " 7. Пароли и доступы (просмотр и смена логинов/паролей AdGuard и 3x-ui)"
         echo " 8. QR-коды подключений (показать QR для выбранного протокола / клиента)"
-        echo " 9. Кластер Combain-Mesh и пользователи (P2P-сеть, подписки с лимитом устройств/дат)"
+        echo " 9. Пользователи, Веб-админка и Кластер Combain-Mesh (ключи comb://, лимиты, P2P)"
         echo " 10. Сервис и автообновление стека (обновление этого сервера / всего кластера)"
+        echo " 11. Быстрое управление пользователями (создать comb:// / сбросить устройства)"
         echo " 0. Выход"
         echo ""
-        read -rp "Выберите пункт [0-10]: " choice
+        read -rp "Выберите пункт [0-11]: " choice
         case "$choice" in
             1) menu_full_install ;;
             2) menu_quick_change_ip ;;
@@ -216,6 +220,7 @@ interactive_loop() {
             8) mod_dashboard_qr_menu; continue ;;
             9) mod_mesh_menu; continue ;;
             10) mod_service_menu; continue ;;
+            11) mod_mesh_users_menu; continue ;;
             0) exit 0 ;;
             *) log_warn "Некорректный пункт меню." ;;
         esac
@@ -239,7 +244,10 @@ main() {
         qr|qrcode|qrcodes)
             mod_dashboard_qr_menu
             ;;
-        mesh|cluster|users)
+        users|user)
+            mod_mesh_users_cli "${@:2}"
+            ;;
+        mesh|cluster)
             mod_mesh_menu
             ;;
         service)
@@ -264,7 +272,7 @@ main() {
             [[ -t 0 ]] && interactive_loop
             ;;
         *)
-            echo "Использование: combain [info [--all] | qr | mesh | service | update [--cluster] | install | change-ip | migrate]"
+            echo "Использование: combain [info [--all] | users | user add <имя> | qr | mesh | service | update [--cluster] | install | change-ip | migrate]"
             exit 1
             ;;
     esac

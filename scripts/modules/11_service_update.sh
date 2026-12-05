@@ -7,18 +7,20 @@ mod_service_update_local() {
     log_step "Автообновление стека Server-Combain на этом сервере"
     state_load_silent
 
-    # 1. Подтягиваем свежую версию репозитория (если это git-клон)
-    if [[ -d "${PROJECT_ROOT}/.git" ]]; then
-        log_info "Обновление кода из Git (${PROJECT_ROOT})..."
-        git -C "${PROJECT_ROOT}" config core.fileMode false 2>/dev/null || true
-        if git -C "${PROJECT_ROOT}" pull --ff-only; then
+    # 1. Подтягиваем свежую версию репозитория (поддержка как корня server/, так и внешнего монорепо)
+    local git_root=""
+    git_root="$(git -C "${PROJECT_ROOT}" rev-parse --show-toplevel 2>/dev/null || echo "${PROJECT_ROOT}")"
+    if [[ -d "${git_root}/.git" ]]; then
+        log_info "Обновление кода из Git (${git_root})..."
+        git -C "${git_root}" config core.fileMode false 2>/dev/null || true
+        if git -C "${git_root}" pull --ff-only; then
             find "${PROJECT_ROOT}" -type f \( -name "*.sh" -o -name "*.py" \) -exec sed -i 's/\r$//' {} + 2>/dev/null || true
             chmod +x "${PROJECT_ROOT}/combain.sh" "${PROJECT_ROOT}/install.sh" 2>/dev/null || true
             find "${PROJECT_ROOT}/scripts" -type f -name "*.sh" -exec chmod +x {} + 2>/dev/null || true
             find "${PROJECT_ROOT}/scripts" -type f -name "*.py" -exec chmod +x {} + 2>/dev/null || true
             ln -sf "${PROJECT_ROOT}/combain.sh" /usr/local/bin/combain 2>/dev/null || true
             ln -sf "${PROJECT_ROOT}/combain.sh" /usr/local/bin/comb 2>/dev/null || true
-            log_ok "Репозиторий обновлен до $(git -C "${PROJECT_ROOT}" rev-parse --short HEAD 2>/dev/null || echo 'latest')."
+            log_ok "Репозиторий обновлен до $(git -C "${git_root}" rev-parse --short HEAD 2>/dev/null || echo 'latest')."
         else
             log_warn "git pull --ff-only не выполнен (возможно есть локальные правки). Продолжаю переприменение текущего кода."
         fi
@@ -33,7 +35,12 @@ mod_service_update_local() {
         # shellcheck disable=SC1090
         source "$_mod"
     done
-    state_load_silent
+    state_ensure_runtime_defaults
+
+    # 2.1. Обновляем базовые правила фаервола (изоляция внутренних портов 8443-8447 и 22777)
+    if declare -f fw_apply_base_rules >/dev/null 2>&1; then
+        fw_apply_base_rules || true
+    fi
 
     # 3. Автодоопределяем IPv6 и страну (для флагов и IPv6-маршрутов в подписке)
     if [[ -z "${SERVER_IPV6:-}" ]] && declare -f detect_server_ipv6 >/dev/null 2>&1; then
@@ -79,8 +86,10 @@ mod_service_update_local() {
         fi
     fi
 
-    # 7. Если включен Combain-Mesh — перезапускаем демон и синхронизируемся с пирами
-    if [[ "${MESH_ENABLED:-0}" == "1" ]]; then
+    # 7. Автоподъем/обновление БД пользователей и API combain-mesh (работает и на 1 сервере, и в кластере)
+    if declare -f mod_mesh_ensure_standalone_ready >/dev/null 2>&1; then
+        mod_mesh_ensure_standalone_ready || true
+    elif [[ "${MESH_ENABLED:-0}" == "1" ]]; then
         if systemctl list-unit-files 2>/dev/null | grep -q '^combain-mesh\.service'; then
             systemctl restart combain-mesh >/dev/null 2>&1 || true
             log_ok "Служба combain-mesh перезапущена."
@@ -88,6 +97,11 @@ mod_service_update_local() {
         if [[ -f "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" ]]; then
             python3 "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" sync-now --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
         fi
+    fi
+
+    # 7.1. Если это ru_relay и после mesh sync обновился mesh_cascade_target.json — пересинхронизируем sniproxy
+    if [[ "${MESH_ROLE:-exit}" == "ru_relay" ]] && command -v sniproxy >/dev/null 2>&1 && declare -f mod_sniproxy_sync_domains >/dev/null 2>&1; then
+        mod_sniproxy_sync_domains || true
     fi
 
     # 8. Тихо обновляем сводку в last_summary.txt

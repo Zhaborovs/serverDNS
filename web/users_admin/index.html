@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Combain — Пользователи и Кластер</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --card: #131924;
+    --card-alt: #182030;
+    --border: #263145;
+    --text: #e6edf3;
+    --muted: #8b98ae;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --green: #10b981;
+    --green-bg: rgba(16,185,129,0.14);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245,158,11,0.15);
+    --red: #ef4444;
+    --red-bg: rgba(239,68,68,0.15);
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .hidden { display: none !important; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 16px 56px; }
+
+  /* Login screen */
+  .login-shell { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .login-card {
+    width: 100%; max-width: 380px; background: var(--card);
+    border: 1px solid var(--border); border-radius: 16px; padding: 28px;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+  }
+  .login-card h1 { margin: 0 0 6px; font-size: 20px; }
+  .login-card p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  input[type="text"], input[type="password"] {
+    width: 100%; background: #0d121c; color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 12px; font-size: 14px; outline: none;
+  }
+  input[type="text"]:focus, input[type="password"]:focus { border-color: var(--accent); }
+  .err-msg { color: var(--red); font-size: 13px; margin: 8px 0 0; min-height: 18px; }
+
+  /* Top Header & Cluster Health */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; background: var(--card);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .host-pill { font-size: 12px; font-weight: 500; color: var(--muted); background: var(--card-alt); padding: 3px 9px; border-radius: 99px; border: 1px solid var(--border); }
+  .nodes-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .node-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+    border-radius: 99px; font-size: 12px; background: var(--card-alt); border: 1px solid var(--border);
+  }
+  .dot-on { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+  .dot-off { width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+
+  /* Buttons & Chips */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--border); background: var(--card-alt); color: var(--text);
+    padding: 8px 12px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s; white-space: nowrap;
+  }
+  .btn:hover { background: #222d42; }
+  .btn-primary { background: var(--green); border-color: var(--green); color: #052e16; font-weight: 700; }
+  .btn-primary:hover { background: #34d399; border-color: #34d399; }
+  .btn-accent { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-accent:hover { background: var(--accent-hover); }
+  .btn-danger { color: var(--red); border-color: rgba(239,68,68,0.35); }
+  .btn-danger:hover { background: var(--red-bg); }
+  .btn-sm { padding: 5px 9px; font-size: 12px; border-radius: 7px; }
+
+  /* Quick Create Bar */
+  .quick-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 18px; margin-bottom: 18px;
+  }
+  .quick-title { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .quick-grid {
+    display: grid;
+    grid-template-columns: minmax(170px, 1.2fr) minmax(175px, 1.1fr) auto auto auto;
+    gap: 10px; align-items: end;
+  }
+  @media (max-width: 980px) {
+    .quick-grid { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 580px) {
+    .quick-grid { grid-template-columns: 1fr; }
+  }
+  .mini-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: block; }
+  .code-row { display: flex; gap: 6px; }
+  .chip-group { display: flex; gap: 4px; background: #0d121c; padding: 3px; border-radius: 9px; border: 1px solid var(--border); }
+  .chip {
+    border: none; background: transparent; color: var(--muted);
+    padding: 6px 9px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .chip.active { background: var(--card-alt); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
+
+  /* Users Table */
+  .table-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .table-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border);
+  }
+  .search-box { max-width: 320px; width: 100%; }
+  .stats-text { font-size: 12px; color: var(--muted); }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: #101520; }
+  tr:last-child td { border-bottom: none; }
+  .user-cell { font-weight: 700; font-size: 14px; }
+  .note-sub { font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; }
+  .badge {
+    display: inline-block; padding: 3px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+  }
+  .b-ok { background: var(--green-bg); color: var(--green); }
+  .b-warn { background: var(--amber-bg); color: var(--amber); }
+  .b-err { background: var(--red-bg); color: var(--red); }
+  .actions-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  /* Expandable devices drawer */
+  .dev-drawer { background: #0d121c; padding: 10px 18px; }
+  .dev-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .dev-item {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 6px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+  }
+  .dev-meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 22px; right: 22px; z-index: 999;
+    background: #10b981; color: #042f1a; font-weight: 700;
+    padding: 11px 18px; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    transition: opacity 0.2s, transform 0.2s;
+  }
+</style>
+</head>
+<body>
+
+<!-- Экран авторизации админа -->
+<div id="loginView" class="login-shell hidden">
+  <div class="login-card">
+    <h1>Combain Admin</h1>
+    <p>Управление пользователями и доступами кластера</p>
+    <div class="field">
+      <label for="admUser">Логин администратора</label>
+      <input id="admUser" type="text" autocomplete="username" placeholder="admin">
+    </div>
+    <div class="field">
+      <label for="admPass">Пароль</label>
+      <input id="admPass" type="password" autocomplete="current-password" placeholder="••••••••••••">
+    </div>
+    <button id="loginBtn" class="btn btn-accent" style="width:100%;margin-top:6px" type="button">Войти</button>
+    <div id="loginErr" class="err-msg"></div>
+  </div>
+</div>
+
+<!-- Основная панель -->
+<div id="appView" class="wrap hidden">
+  <div class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Combain • Пользователи</span>
+      <span id="serverHostPill" class="host-pill"></span>
+    </div>
+    <div id="nodesBar" class="nodes-bar"></div>
+    <div style="display:flex;gap:8px">
+      <button id="syncBtn" class="btn btn-sm" type="button">🔄 Синхронизировать сейчас</button>
+      <button id="logoutBtn" class="btn btn-sm" type="button">Выйти</button>
+    </div>
+  </div>
+
+  <!-- Быстрое создание за 3 секунды -->
+  <div class="quick-card">
+    <div class="quick-title">
+      <span>⚡ Быстрое создание доступа (можно писать по-русски — логин создастся автоматически)</span>
+      <span id="translitHint" style="color:var(--accent)"></span>
+    </div>
+    <div class="quick-grid">
+      <div>
+        <span class="mini-label">Имя человека или логин</span>
+        <input id="newName" type="text" placeholder="напр. Мама или ivan">
+      </div>
+      <div>
+        <span class="mini-label">Код входа (Crockford)</span>
+        <div class="code-row">
+          <input id="newCode" type="text" spellcheck="false">
+          <button id="regenCodeBtn" class="btn btn-sm" type="button" title="Сгенерировать другой код">🎲</button>
+        </div>
+      </div>
+      <div>
+        <span class="mini-label">Лимит устройств</span>
+        <div id="devChips" class="chip-group">
+          <button class="chip" data-val="1" type="button">1</button>
+          <button class="chip active" data-val="3" type="button">3</button>
+          <button class="chip" data-val="5" type="button">5</button>
+          <button class="chip" data-val="10" type="button">10</button>
+        </div>
+      </div>
+      <div>
+        <span class="mini-label">Срок действия</span>
+        <div id="dayChips" class="chip-group">
+          <button class="chip active" data-val="0" type="button">∞</button>
+          <button class="chip" data-val="30" type="button">30д</button>
+          <button class="chip" data-val="90" type="button">90д</button>
+          <button class="chip" data-val="365" type="button">1г</button>
+        </div>
+      </div>
+      <div>
+        <button id="createBtn" class="btn btn-primary" style="width:100%;padding:9px 14px" type="button">
+          + Создать и скопировать для ТГ
+        </button>
+      </div>
+    </div>
+    <div id="createErr" class="err-msg" style="min-height:0"></div>
+  </div>
+
+  <!-- Таблица пользователей -->
+  <div class="table-card">
+    <div class="table-toolbar">
+      <input id="searchInput" class="search-box" type="text" placeholder="Поиск по имени, логину, устройству или IP...">
+      <span id="statsLabel" class="stats-text"></span>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Пользователь</th>
+            <th>Статус</th>
+            <th>Устройства</th>
+            <th>Срок</th>
+            <th>Быстрые действия</th>
+          </tr>
+        </thead>
+        <tbody id="usersTbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script nonce="__CSP_NONCE__">
+(function() {
+  "use strict";
+
+  var basePath = window.location.pathname.replace(/\/+$/, "");
+  var csrfToken = "";
+  var allUsers = [];
+  var expandedUsers = {};
+  // Кэш одноразовых карточек с паролем в памяти вкладки сразу после создания / ротации
+  var freshCardsByUser = {};
+  var selectedMaxDevices = 3;
+  var selectedDays = 0;
+  var toastTimer = null;
+
+  var CYR_MAP = {
+    "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"e","ж":"zh","з":"z","и":"i","й":"y",
+    "к":"k","л":"l","м":"m","н":"n","о":"o","п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f",
+    "х":"kh","ц":"ts","ч":"ch","ш":"sh","щ":"shch","ъ":"","ы":"y","ь":"","э":"e","ю":"yu","я":"ya"
+  };
+
+  function translitToUsername(raw) {
+    var s = (raw || "").trim().toLowerCase();
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (CYR_MAP[ch] !== undefined) out += CYR_MAP[ch];
+      else if (/[a-z0-9_.-]/.test(ch)) out += ch;
+      else if (/\s/.test(ch)) out += "_";
+    }
+    out = out.replace(/_+/g, "_").replace(/^[_.-]+|[_.-]+$/g, "");
+    return out.slice(0, 32);
+  }
+
+  function genLocalCode() {
+    var alpha = "23456789abcdefghjkmnpqrstuvwxyz";
+    var arr = new Uint32Array(12);
+    window.crypto.getRandomValues(arr);
+    var parts = [];
+    for (var g = 0; g < 3; g++) {
+      var seg = "";
+      for (var i = 0; i < 4; i++) seg += alpha[arr[g * 4 + i] % alpha.length];
+      parts.push(seg);
+    }
+    return parts.join("-");
+  }
+
+  function showToast(msg) {
+    var t = document.getElementById("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() { t.classList.add("hidden"); }, 2800);
+  }
+
+  function copyText(text, label) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function() {
+        showToast(label || "Скопировано в буфер обмена!");
+      }).catch(function() { fallbackCopy(text, label); });
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+
+  function fallbackCopy(text, label) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); showToast(label || "Скопировано!"); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function apiFetch(subPath, method, payload) {
+    var headers = { "Accept": "application/json" };
+    if (method !== "GET") {
+      headers["Content-Type"] = "application/json";
+      if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
+    }
+    return fetch(basePath + subPath, {
+      method: method,
+      headers: headers,
+      credentials: "same-origin",
+      body: payload ? JSON.stringify(payload) : undefined
+    }).then(function(r) {
+      return r.json().catch(function() { return {}; }).then(function(body) {
+        return { status: r.status, body: body };
+      });
+    });
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function formatDate(ms) {
+    if (!ms || ms <= 0) return "Безлимит";
+    var d = new Date(ms);
+    return d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
+  }
+
+  function formatAgo(ms) {
+    if (!ms) return "—";
+    var sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (sec < 60) return "только что";
+    if (sec < 3600) return Math.floor(sec / 60) + " мин назад";
+    if (sec < 86400) return Math.floor(sec / 3600) + " ч назад";
+    return Math.floor(sec / 86400) + " дн назад";
+  }
+
+  function renderNodes(nodes) {
+    var bar = document.getElementById("nodesBar");
+    bar.replaceChildren();
+    (nodes || []).forEach(function(n) {
+      var pill = el("span", "node-pill");
+      var dot = el("span", n.status === "online" ? "dot-on" : "dot-off");
+      var cc = n.country_code ? "[" + n.country_code + "] " : "";
+      var txt = el("span", "", cc + (n.name || n.node_id) + (n.role === "ru_relay" ? " • relay" : ""));
+      pill.appendChild(dot);
+      pill.appendChild(txt);
+      bar.appendChild(pill);
+    });
+  }
+
+  function renderUsers() {
+    var q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
+    var tbody = document.getElementById("usersTbody");
+    tbody.replaceChildren();
+
+    var activeCount = allUsers.filter(function(u) { return u.enabled && (!u.expires_at || u.expires_at > Date.now()); }).length;
+    document.getElementById("statsLabel").textContent = "Всего: " + allUsers.length + " • Активных: " + activeCount;
+
+    var filtered = allUsers.filter(function(u) {
+      if (!q) return true;
+      if (u.username.toLowerCase().indexOf(q) >= 0) return true;
+      if ((u.note || "").toLowerCase().indexOf(q) >= 0) return true;
+      return (u.devices || []).some(function(d) {
+        return (d.device_name || "").toLowerCase().indexOf(q) >= 0 ||
+               (d.last_ip || "").toLowerCase().indexOf(q) >= 0 ||
+               (d.hwid || "").toLowerCase().indexOf(q) >= 0;
+      });
+    });
+
+    if (filtered.length === 0) {
+      var trEmpty = el("tr");
+      var tdEmpty = el("td", "", q ? "Ничего не найдено по запросу." : "Пользователей пока нет — создайте первого в панели выше.");
+      tdEmpty.colSpan = 5;
+      tdEmpty.style.color = "var(--muted)";
+      tdEmpty.style.textAlign = "center";
+      tdEmpty.style.padding = "28px";
+      trEmpty.appendChild(tdEmpty);
+      tbody.appendChild(trEmpty);
+      return;
+    }
+
+    var now = Date.now();
+    filtered.forEach(function(u) {
+      var cached = freshCardsByUser[u.username];
+      var tr = el("tr");
+
+      // 1. User + Note
+      var tdUser = el("td");
+      tdUser.appendChild(el("div", "user-cell", u.username));
+      if (u.note) tdUser.appendChild(el("div", "note-sub", u.note));
+      tr.appendChild(tdUser);
+
+      // 2. Status
+      var tdStatus = el("td");
+      var isExpired = u.expires_at > 0 && u.expires_at <= now;
+      if (!u.enabled) tdStatus.appendChild(el("span", "badge b-err", "Отключен"));
+      else if (isExpired) tdStatus.appendChild(el("span", "badge b-err", "Истек"));
+      else tdStatus.appendChild(el("span", "badge b-ok", "Активен"));
+      tr.appendChild(tdStatus);
+
+      // 3. Devices button
+      var tdDev = el("td");
+      var atLimit = u.max_devices > 0 && u.used_devices >= u.max_devices;
+      var devBtn = el("button", "btn btn-sm", "📱 " + u.used_devices + "/" + u.max_devices + " устр. ▾");
+      if (atLimit) devBtn.style.borderColor = "var(--amber)";
+      devBtn.type = "button";
+      devBtn.addEventListener("click", function() {
+        expandedUsers[u.user_id] = !expandedUsers[u.user_id];
+        renderUsers();
+      });
+      tdDev.appendChild(devBtn);
+      tr.appendChild(tdDev);
+
+      // 4. Expiry
+      var tdExp = el("td");
+      var soon = u.expires_at > now && (u.expires_at - now) < 3 * 86400 * 1000;
+      var expBadge = el("span", soon ? "badge b-warn" : "", formatDate(u.expires_at));
+      tdExp.appendChild(expBadge);
+      tr.appendChild(tdExp);
+
+      // 5. Quick Actions
+      var tdAct = el("td");
+      var rowAct = el("div", "actions-row");
+
+      var btnCard = el("button", "btn btn-sm", "📋 ТГ-карточка");
+      btnCard.type = "button";
+      btnCard.addEventListener("click", function() {
+        copyText(cached ? cached.telegram_card : u.telegram_card, "Карточка для Telegram скопирована!");
+      });
+
+      var btnComb = el("button", "btn btn-sm", "🔑 comb://");
+      btnComb.type = "button";
+      btnComb.addEventListener("click", function() {
+        copyText(cached ? cached.comb_cred_uri : u.comb_token_uri, "Ключ comb:// скопирован!");
+      });
+
+      var btnRot = el("button", "btn btn-sm", "🔄 Новый код");
+      btnRot.type = "button";
+      btnRot.title = "Перевыпустить код входа + токен и сбросить устройства";
+      btnRot.addEventListener("click", function() {
+        if (!window.confirm("Перевыпустить код и токен для «" + u.username + "»? Старые ключи перестанут работать.")) return;
+        userAction(u.username, { action: "rotate" }, function(respUser) {
+          freshCardsByUser[respUser.username] = respUser;
+          copyText(respUser.telegram_card, "Новый код создан и скопирован для ТГ!");
+        });
+      });
+
+      var btnExt = el("button", "btn btn-sm", "+30 дн.");
+      btnExt.type = "button";
+      btnExt.addEventListener("click", function() {
+        userAction(u.username, { action: "extend", days: 30 }, function() {
+          showToast("Продлено на +30 дней");
+        });
+      });
+
+      var btnToggle = el("button", "btn btn-sm", u.enabled ? "Пауза" : "Включить");
+      btnToggle.type = "button";
+      btnToggle.addEventListener("click", function() {
+        userAction(u.username, { action: "toggle_enabled", enabled: !u.enabled });
+      });
+
+      var btnDel = el("button", "btn btn-sm btn-danger", "🗑");
+      btnDel.type = "button";
+      btnDel.title = "Удалить пользователя";
+      btnDel.addEventListener("click", function() {
+        if (!window.confirm("Удалить пользователя «" + u.username + "» со всех серверов кластера?")) return;
+        userAction(u.username, { action: "delete" }, function() {
+          showToast("Пользователь удален");
+        });
+      });
+
+      rowAct.append(btnCard, btnComb, btnRot, btnExt, btnToggle, btnDel);
+      tdAct.appendChild(rowAct);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+
+      // Expandable device list row
+      if (expandedUsers[u.user_id]) {
+        var trDev = el("tr");
+        var tdDrawer = el("td", "dev-drawer");
+        tdDrawer.colSpan = 5;
+
+        var list = el("div", "dev-list");
+        if (!u.devices || u.devices.length === 0) {
+          list.appendChild(el("div", "stats-text", "Привязанных устройств пока нет."));
+        } else {
+          u.devices.forEach(function(d) {
+            var item = el("div", "dev-item");
+            var left = el("div");
+            left.appendChild(el("strong", "", d.device_name || "Устройство"));
+            left.appendChild(el("span", "dev-meta", "  •  " + d.hwid + (d.last_ip ? "  •  IP: " + d.last_ip : "") + "  •  " + formatAgo(d.last_seen)));
+            var rmBtn = el("button", "btn btn-sm btn-danger", "× Отвязать");
+            rmBtn.type = "button";
+            rmBtn.addEventListener("click", function() {
+              userAction(u.username, { action: "delete_device", hwid: d.hwid }, function() {
+                showToast("Устройство отвязано");
+              });
+            });
+            item.append(left, rmBtn);
+            list.appendChild(item);
+          });
+        }
+        tdDrawer.appendChild(list);
+
+        if (u.devices && u.devices.length > 0) {
+          var rstAllBtn = el("button", "btn btn-sm", "Сбросить все устройства (" + u.devices.length + ")");
+          rstAllBtn.type = "button";
+          rstAllBtn.addEventListener("click", function() {
+            userAction(u.username, { action: "reset_devices" }, function() {
+              showToast("Все устройства сброшены");
+            });
+          });
+          tdDrawer.appendChild(rstAllBtn);
+        }
+
+        trDev.appendChild(tdDrawer);
+        tbody.appendChild(trDev);
+      }
+    });
+  }
+
+  function loadOverview() {
+    return apiFetch("/api/overview", "GET").then(function(res) {
+      if (res.status === 401) {
+        showLogin();
+        return;
+      }
+      var b = res.body;
+      document.getElementById("serverHostPill").textContent = (b.server && b.server.host) || "";
+      var codeInput = document.getElementById("newCode");
+      if (!codeInput.value && b.server && b.server.next_suggested_code) {
+        codeInput.value = b.server.next_suggested_code;
+      }
+      renderNodes(b.nodes || []);
+      allUsers = b.users || [];
+      renderUsers();
+    });
+  }
+
+  function userAction(username, extra, onDone) {
+    var body = Object.assign({ username: username }, extra);
+    apiFetch("/api/users/action", "POST", body).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        if (onDone) onDone(res.body.user);
+        loadOverview();
+      } else {
+        showToast("Ошибка: " + (res.body.message || res.body.error || res.status));
+      }
+    });
+  }
+
+  function showLogin() {
+    document.getElementById("appView").classList.add("hidden");
+    document.getElementById("loginView").classList.remove("hidden");
+    document.getElementById("admPass").focus();
+  }
+
+  function showApp() {
+    document.getElementById("loginView").classList.add("hidden");
+    document.getElementById("appView").classList.remove("hidden");
+    loadOverview();
+  }
+
+  // Event bindings
+  document.getElementById("loginBtn").addEventListener("click", doLogin);
+  document.getElementById("admPass").addEventListener("keydown", function(e) {
+    if (e.key === "Enter") doLogin();
+  });
+
+  function doLogin() {
+    var u = document.getElementById("admUser").value.trim();
+    var p = document.getElementById("admPass").value;
+    var errEl = document.getElementById("loginErr");
+    errEl.textContent = "";
+    apiFetch("/api/login", "POST", { username: u, password: p }).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        csrfToken = res.body.csrf_token || "";
+        document.getElementById("admPass").value = "";
+        showApp();
+      } else if (res.status === 429) {
+        errEl.textContent = "Слишком много попыток. Подождите 15 минут.";
+      } else {
+        errEl.textContent = "Неверный логин или пароль администратора.";
+      }
+    });
+  }
+
+  document.getElementById("logoutBtn").addEventListener("click", function() {
+    apiFetch("/api/logout", "POST", {}).then(function() {
+      csrfToken = "";
+      showLogin();
+    });
+  });
+
+  document.getElementById("syncBtn").addEventListener("click", function() {
+    apiFetch("/api/sync-now", "POST", {}).then(function() {
+      showToast("Кластер и 3x-ui синхронизированы!");
+      loadOverview();
+    });
+  });
+
+  document.getElementById("regenCodeBtn").addEventListener("click", function() {
+    document.getElementById("newCode").value = genLocalCode();
+  });
+
+  document.getElementById("newName").addEventListener("input", function(e) {
+    var raw = e.target.value;
+    var slug = translitToUsername(raw);
+    var hint = document.getElementById("translitHint");
+    if (raw.trim() && slug && raw.trim().toLowerCase() !== slug) {
+      hint.textContent = "Логин: " + slug + " (заметка: «" + raw.trim() + "»)";
+    } else {
+      hint.textContent = "";
+    }
+  });
+
+  document.getElementById("newName").addEventListener("keydown", function(e) {
+    if (e.key === "Enter") createUserNow();
+  });
+
+  function bindChips(containerId, setter) {
+    var box = document.getElementById(containerId);
+    Array.prototype.forEach.call(box.querySelectorAll(".chip"), function(btn) {
+      btn.addEventListener("click", function() {
+        Array.prototype.forEach.call(box.querySelectorAll(".chip"), function(b) { b.classList.remove("active"); });
+        btn.classList.add("active");
+        setter(parseInt(btn.getAttribute("data-val"), 10) || 0);
+      });
+    });
+  }
+  bindChips("devChips", function(v) { selectedMaxDevices = v; });
+  bindChips("dayChips", function(v) { selectedDays = v; });
+
+  document.getElementById("createBtn").addEventListener("click", createUserNow);
+
+  function createUserNow() {
+    var rawName = document.getElementById("newName").value.trim();
+    var errEl = document.getElementById("createErr");
+    errEl.textContent = "";
+    var username = translitToUsername(rawName);
+    if (!username) {
+      errEl.textContent = "Введите имя или логин пользователя.";
+      return;
+    }
+    var note = rawName.toLowerCase() !== username ? rawName : "";
+    var code = document.getElementById("newCode").value.trim();
+
+    apiFetch("/api/users", "POST", {
+      username: username,
+      access_code: code,
+      max_devices: selectedMaxDevices,
+      days: selectedDays,
+      note: note
+    }).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        var created = res.body.user;
+        freshCardsByUser[created.username] = created;
+        copyText(created.telegram_card, "✓ Создан (" + created.username + ") — карточка скопирована для ТГ!");
+        document.getElementById("newName").value = "";
+        document.getElementById("translitHint").textContent = "";
+        document.getElementById("newCode").value = res.body.next_suggested_code || genLocalCode();
+        loadOverview();
+      } else {
+        errEl.textContent = res.body.message || ("Ошибка: " + (res.body.error || res.status));
+      }
+    });
+  }
+
+  document.getElementById("searchInput").addEventListener("input", renderUsers);
+
+  // Initial session check
+  apiFetch("/api/session", "GET").then(function(res) {
+    if (res.status === 200 && res.body.authenticated) {
+      csrfToken = res.body.csrf_token || "";
+      showApp();
+    } else {
+      showLogin();
+    }
+  });
+})();
+</script>
+</body>
+</html>

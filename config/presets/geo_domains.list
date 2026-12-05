@@ -4,8 +4,8 @@
 # Формат: по одному базовому домену на строку. Комментарии начинаются с '#'.
 # При применении для каждого домена в AdGuard Home создаются 3 правила:
 #   ||domain^$dnsrewrite=NOERROR;A;<SERVER_IP>
-#   ||domain^$dnstype=AAAA
-#   ||domain^$dnstype=HTTPS
+#   ||domain^$dnstype=AAAA,dnsrewrite=NOERROR;;
+#   ||domain^$dnstype=HTTPS,dnsrewrite=NOERROR;;
 # И соответствующее правило проксирования в /etc/sniproxy.conf.
 # ==============================================================================
 
