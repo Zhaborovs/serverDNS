@@ -1461,10 +1461,20 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         for n in healthy:
             nid = str(n["node_id"])
             is_local = nid == self.server.local_node_id
-            base_dom = str(n.get("base_domain") or "").strip()
-            dns_dom = str(n.get("dns_domain") or "").strip() or base_dom
-            pub_ip = str(n.get("public_ip") or "").strip()
-            pub_ipv6 = str(n.get("public_ipv6") or "").strip()
+            base_dom = str(n.get("base_domain") or "").strip() or (
+                str(state_env.get("BASE_DOMAIN") or "").strip() if is_local else ""
+            )
+            dns_dom = (
+                str(n.get("dns_domain") or "").strip()
+                or (str(state_env.get("DNS_DOMAIN") or "").strip() if is_local else "")
+                or base_dom
+            )
+            pub_ip = str(n.get("public_ip") or "").strip() or (
+                str(state_env.get("SERVER_IP") or "").strip() if is_local else ""
+            )
+            pub_ipv6 = str(n.get("public_ipv6") or "").strip() or (
+                str(state_env.get("SERVER_IPV6") or "").strip() if is_local else ""
+            )
             role = str(n.get("role") or "exit")
             cc = str(n.get("country_code") or "").strip().upper()
             if not cc and role == "ru_relay":
@@ -1509,6 +1519,55 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 )
 
         mirrors.extend(ip_mirrors)
+
+        if not smart_dns:
+            cfg_dom = (state_env.get("BASE_DOMAIN") or "").strip()
+            cfg_dns_dom = (state_env.get("DNS_DOMAIN") or "").strip() or cfg_dom
+            cfg_ip = (state_env.get("SERVER_IP") or "").strip()
+            cfg_ipv6 = (state_env.get("SERVER_IPV6") or "").strip()
+            cfg_role = (state_env.get("MESH_ROLE") or "exit").strip() or "exit"
+            cfg_cc = (
+                state_env.get("MESH_COUNTRY_CODE")
+                or state_env.get("SERVER_COUNTRY_CODE")
+                or ""
+            ).strip().upper()
+            if not cfg_cc and cfg_role == "ru_relay":
+                cfg_cc = "RU"
+            if cfg_dns_dom or cfg_ip:
+                nid = self.server.local_node_id or "local"
+                fallback_name = (
+                    state_env.get("MESH_NODE_NAME") or cfg_dom or cfg_ip or "Основной сервер"
+                ).strip()
+                dns_cap = (cfg_role == "exit") or local_has_cascade
+                smart_dns.append(
+                    {
+                        "node_id": nid,
+                        "name": fallback_name,
+                        "role": cfg_role,
+                        "country_code": cfg_cc,
+                        "dns_capable": dns_cap,
+                        "ip": cfg_ip,
+                        "ipv6": cfg_ipv6,
+                        "doh": f"https://{cfg_dns_dom}/dns-query" if cfg_dns_dom else "",
+                        "dot": f"tls://{cfg_dns_dom}" if cfg_dns_dom else "",
+                        "dot_hostname": cfg_dns_dom,
+                        "custom_dot_port": local_custom_dot,
+                    }
+                )
+                if cfg_dom:
+                    dom_url = f"https://{cfg_dom}"
+                    if dom_url not in mirrors:
+                        mirrors.append(dom_url)
+                if cfg_ip and local_spki:
+                    ip_entry_fb: dict[str, Any] = {
+                        "type": "ip",
+                        "ip": cfg_ip,
+                        "spki_pin": local_spki,
+                        "node_id": nid,
+                    }
+                    if cfg_ipv6:
+                        ip_entry_fb["ipv6"] = cfg_ipv6
+                    mirrors.append(ip_entry_fb)
 
         if not primary_https_base:
             cfg_dom = (state_env.get("BASE_DOMAIN") or "").strip()
