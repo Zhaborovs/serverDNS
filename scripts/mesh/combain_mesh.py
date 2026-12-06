@@ -302,6 +302,7 @@ def cmd_init_node(args: argparse.Namespace) -> int:
     raw_desc = getattr(args, "description", None)
 
     with MeshDB(db_path) as db:
+        db.ensure_default_external_dns(restore_deleted=False)
         target_nid = args.node_id or db.get_meta("local_node_id") or None
         existing_node = db.get_node(target_nid) if target_nid else None
         db_locked = bool(existing_node and int(existing_node.get("country_locked") or 0) == 1)
@@ -569,6 +570,7 @@ def cmd_cluster_update(args: argparse.Namespace) -> int:
 def cmd_daemon(args: argparse.Namespace) -> int:
     db_path = _resolve_db_path(args)
     db = MeshDB(db_path)
+    db.ensure_default_external_dns(restore_deleted=False)
     local_node_id = args.node_id or db.get_meta("local_node_id", "")
     secret = _resolve_secret(args, db)
     port = _resolve_port(args, db)

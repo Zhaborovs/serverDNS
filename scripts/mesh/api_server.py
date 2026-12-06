@@ -2517,6 +2517,17 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_admin_dns_external(self, data: dict[str, Any], headers: dict[str, str]) -> None:
         action = str(data.get("action") or "").strip().lower()
+        if action == "seed_defaults":
+            seeded = self.server.db.ensure_default_external_dns(restore_deleted=True)
+            if seeded > 0:
+                self._trigger_post_admin_sync()
+            self._send_json(
+                200,
+                {"ok": True, "seeded": seeded, "overview": self._build_admin_overview()},
+                headers,
+            )
+            return
+
         if action == "create":
             existing = self.server.db.list_external_dns(include_deleted=False, only_enabled=False)
             raw_order = data.get("sort_order")

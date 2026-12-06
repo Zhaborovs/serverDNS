@@ -1488,6 +1488,59 @@ class TestCombainMesh(unittest.TestCase):
             db1.close()
             db2.close()
 
+    def test_default_external_dns_starter_pack_idempotency_and_lww(self) -> None:
+        """
+        Verify starter DNS pack (Comss.one, Xbox DNS, Cloudflare, Google, AdGuard, Quad9):
+        - `ensure_default_external_dns(restore_deleted=False)` seeds 6 entries once (`updated_at=1`).
+        - Admin deletions (`deleted=1`) and edits (`updated_at > 1`) are never overwritten on subsequent runs.
+        - `ensure_default_external_dns(restore_deleted=True)` revives deleted presets without touching edited active ones.
+        """
+        db_a = MeshDB(self.tmpdir / "pack_a.db")
+        db_b = MeshDB(self.tmpdir / "pack_b.db")
+        try:
+            seeded_1 = db_a.ensure_default_external_dns(restore_deleted=False)
+            self.assertEqual(seeded_1, 6)
+            seeded_2 = db_a.ensure_default_external_dns(restore_deleted=False)
+            self.assertEqual(seeded_2, 0)
+
+            items = db_a.list_external_dns()
+            ids = [x["dns_id"] for x in items]
+            self.assertEqual(
+                ids,
+                [
+                    "preset-comss",
+                    "preset-xbox",
+                    "preset-cloudflare",
+                    "preset-google",
+                    "preset-adguard",
+                    "preset-quad9",
+                ],
+            )
+
+            # Admin customizes Comss title and deletes Quad9
+            db_a.update_external_dns("preset-comss", name="Comss Custom")
+            db_a.delete_external_dns("preset-quad9")
+
+            # Daemon restart must NOT re-add deleted Quad9 or overwrite Comss Custom
+            self.assertEqual(db_a.ensure_default_external_dns(restore_deleted=False), 0)
+            self.assertEqual(db_a.get_external_dns("preset-comss")["name"], "Comss Custom")
+            self.assertEqual(len(db_a.list_external_dns()), 5)
+
+            # Peer B also starts with default pack (`updated_at=1`) and receives delta from A -> LWW applies!
+            db_b.ensure_default_external_dns(restore_deleted=False)
+            db_b.merge_delta(db_a.export_delta(0))
+            self.assertEqual(db_b.get_external_dns("preset-comss")["name"], "Comss Custom")
+            self.assertNotIn("preset-quad9", [x["dns_id"] for x in db_b.list_external_dns()])
+
+            # Explicit admin restore (`restore_deleted=True`) revives only deleted Quad9 while preserving Comss Custom
+            revived = db_a.ensure_default_external_dns(restore_deleted=True)
+            self.assertEqual(revived, 1)
+            self.assertEqual(len(db_a.list_external_dns()), 6)
+            self.assertEqual(db_a.get_external_dns("preset-comss")["name"], "Comss Custom")
+        finally:
+            db_a.close()
+            db_b.close()
+
 
 if __name__ == "__main__":
     unittest.main()

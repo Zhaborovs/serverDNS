@@ -400,10 +400,13 @@
     <div class="table-card">
       <div class="section-head">
         <div>
-          <div class="section-title">2. Сторонние и резервные DNS-серверы в списке клиентов</div>
-          <div class="section-sub">Отображаются в клиентском приложении сразу после ваших собственных серверов Combain в указанном ниже порядке.</div>
+          <div class="section-title">2. Сторонние и открытые DNS-серверы в списке клиентов</div>
+          <div class="section-sub">Отображаются в клиентском приложении сразу после ваших собственных серверов Combain в указанном ниже порядке (включая стартовый пак Smart DNS и открытых резолверов).</div>
         </div>
-        <span id="extStatsLabel" class="stats-text"></span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span id="extStatsLabel" class="stats-text"></span>
+          <button id="extSeedDefaultsBtn" class="btn btn-sm" type="button" title="Добавить недостающие серверы из стандартного пака (Comss, Xbox DNS, Cloudflare, Google, AdGuard, Quad9)">📥 Стандартный пак</button>
+        </div>
       </div>
       <div class="table-scroll">
         <table>
@@ -1251,6 +1254,13 @@
       }
     });
   }
+
+  document.getElementById("extSeedDefaultsBtn").addEventListener("click", function() {
+    extDnsAction({ action: "seed_defaults" }, function(body) {
+      var n = (body && typeof body.seeded === "number") ? body.seeded : 0;
+      showToast(n > 0 ? ("✓ Добавлено серверов из стандартного пака: " + n) : "✓ Все серверы из стандартного пака уже в списке");
+    });
+  });
 
   // Initial session check
   apiFetch("/api/session", "GET").then(function(res) {

@@ -99,6 +99,90 @@ EXTERNAL_DNS_COLUMNS = (
     "deleted",
 )
 
+# Pre-populated starter pack of popular community Smart DNS & open non-bypass encrypted DNS resolvers.
+# Seeded once with `updated_at = 1` so any admin edit, toggle, reorder, or tombstone (`updated_at > 1`)
+# strictly wins during LWW cluster replication and restarts.
+DEFAULT_EXTERNAL_DNS_PACK: tuple[dict[str, Any], ...] = (
+    {
+        "dns_id": "preset-comss",
+        "name": "Comss.one DNS (Smart DNS)",
+        "description": "Сторонний Smart DNS: ИИ (ChatGPT, Gemini, Copilot), обновления и антиреклама",
+        "country_code": "",
+        "doh_url": "https://dns.comss.one/dns-query",
+        "dot_url": "tls://dns.comss.one",
+        "ip": "",
+        "ipv6": "",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 210,
+    },
+    {
+        "dns_id": "preset-xbox",
+        "name": "Xbox DNS (Smart DNS)",
+        "description": "Сторонний Smart DNS: игры и сервисы Xbox, обход геоблоков",
+        "country_code": "",
+        "doh_url": "https://xbox-dns.ru/dns-query",
+        "dot_url": "tls://xbox-dns.ru",
+        "ip": "",
+        "ipv6": "",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 220,
+    },
+    {
+        "dns_id": "preset-cloudflare",
+        "name": "Cloudflare 1.1.1.1 (Открытый)",
+        "description": "Открытый шифрованный DNS без обхода геоблока (защита от подмены DNS провайдером)",
+        "country_code": "",
+        "doh_url": "https://cloudflare-dns.com/dns-query",
+        "dot_url": "tls://one.one.one.one",
+        "ip": "1.1.1.1",
+        "ipv6": "2606:4700:4700::1111",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 310,
+    },
+    {
+        "dns_id": "preset-google",
+        "name": "Google 8.8.8.8 (Открытый)",
+        "description": "Открытый шифрованный DNS Google без обхода геоблока (защита от подмены DNS)",
+        "country_code": "",
+        "doh_url": "https://dns.google/dns-query",
+        "dot_url": "tls://dns.google",
+        "ip": "8.8.8.8",
+        "ipv6": "2001:4860:4860::8888",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 320,
+    },
+    {
+        "dns_id": "preset-adguard",
+        "name": "AdGuard DNS (Открытый, антиреклама)",
+        "description": "Открытый DNS с блокировкой рекламы и трекеров, без обхода геоблока",
+        "country_code": "",
+        "doh_url": "https://dns.adguard-dns.com/dns-query",
+        "dot_url": "tls://dns.adguard-dns.com",
+        "ip": "94.140.14.14",
+        "ipv6": "2a10:50c0::ad1:ff",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 330,
+    },
+    {
+        "dns_id": "preset-quad9",
+        "name": "Quad9 9.9.9.9 (Открытый)",
+        "description": "Открытый защищённый DNS без обхода геоблока",
+        "country_code": "",
+        "doh_url": "https://dns.quad9.net/dns-query",
+        "dot_url": "tls://dns.quad9.net",
+        "ip": "9.9.9.9",
+        "ipv6": "2620:fe::fe",
+        "is_cdn": 0,
+        "enabled": 1,
+        "sort_order": 340,
+    },
+)
+
 CLUSTER_SETTING_COLUMNS = (
     "key",
     "value",
@@ -1577,6 +1661,58 @@ class MeshDB:
                 f"SELECT * FROM external_dns {where_sql} ORDER BY sort_order ASC, name ASC, dns_id ASC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def ensure_default_external_dns(self, *, restore_deleted: bool = False) -> int:
+        """
+        Idempotently seed `DEFAULT_EXTERNAL_DNS_PACK` into `external_dns`.
+        - When `restore_deleted=False` (automatic daemon/node init): inserts ONLY `dns_id`s
+          that have never existed in `external_dns`, using `updated_at = 1` so any admin edit,
+          disable, reorder, or tombstone (`deleted = 1`, `updated_at > 1`) is preserved forever.
+        - When `restore_deleted=True` (explicit admin restore button): also revives presets
+          that were previously deleted (`deleted = 1`) with a fresh LWW timestamp.
+        """
+        seeded = 0
+        with self._lock:
+            for item in DEFAULT_EXTERNAL_DNS_PACK:
+                did = str(item["dns_id"])
+                existing = self._conn.execute(
+                    "SELECT updated_at, deleted FROM external_dns WHERE dns_id = ?",
+                    (did,),
+                ).fetchone()
+                if existing is None:
+                    self.upsert_external_dns(
+                        dns_id=did,
+                        name=str(item["name"]),
+                        description=str(item["description"]),
+                        country_code=str(item["country_code"]),
+                        doh_url=str(item["doh_url"]),
+                        dot_url=str(item["dot_url"]),
+                        ip=str(item["ip"]),
+                        ipv6=str(item["ipv6"]),
+                        is_cdn=int(item["is_cdn"]),
+                        enabled=int(item["enabled"]),
+                        sort_order=int(item["sort_order"]),
+                        updated_at=1,
+                        deleted=0,
+                    )
+                    seeded += 1
+                elif restore_deleted and int(existing["deleted"] or 0) == 1:
+                    self.upsert_external_dns(
+                        dns_id=did,
+                        name=str(item["name"]),
+                        description=str(item["description"]),
+                        country_code=str(item["country_code"]),
+                        doh_url=str(item["doh_url"]),
+                        dot_url=str(item["dot_url"]),
+                        ip=str(item["ip"]),
+                        ipv6=str(item["ipv6"]),
+                        is_cdn=int(item["is_cdn"]),
+                        enabled=int(item["enabled"]),
+                        sort_order=int(item["sort_order"]),
+                        deleted=0,
+                    )
+                    seeded += 1
+        return seeded
 
     def get_cluster_setting(self, key: str, default: str = "") -> str:
         clean_key = (key or "").strip()
