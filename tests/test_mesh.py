@@ -217,7 +217,16 @@ class TestCombainMesh(unittest.TestCase):
         # Idempotency check: re-merging same delta applies 0 changes
         delta_from_n1 = n1.db.export_delta(since_ms=0)
         stats = n3.db.merge_delta(delta_from_n1)
-        self.assertEqual(stats, {"nodes_applied": 0, "users_applied": 0, "devices_applied": 0})
+        self.assertEqual(
+            stats,
+            {
+                "nodes_applied": 0,
+                "users_applied": 0,
+                "devices_applied": 0,
+                "external_dns_applied": 0,
+                "cluster_settings_applied": 0,
+            },
+        )
 
     def test_hmac_auth_and_replay_protection(self) -> None:
         n1 = self._spawn_node(
@@ -1214,6 +1223,270 @@ class TestCombainMesh(unittest.TestCase):
         finally:
             srv.stop()
             db.close()
+
+    # ------------------------------------------------------------------
+    # 6. Country Lock, External DNS LWW, Custom-Path .mobileconfig & Admin DNS API
+    # ------------------------------------------------------------------
+
+    def test_country_lock_external_dns_lww_mobileconfig_and_admin_dns_api(self) -> None:
+        import plistlib
+        from scripts.mesh.api_server import parse_env_file
+        from scripts.mesh.mesh_db import extract_dot_hostname_for_entry, normalize_doh_url_input
+
+        # 1. URL & DoT hostname helper edge cases
+        self.assertEqual(normalize_doh_url_input("https://dns.comss.one"), "https://dns.comss.one/dns-query")
+        self.assertEqual(normalize_doh_url_input("https://dns.controld.com/p2"), "https://dns.controld.com/p2")
+        with self.assertRaises(ValueError):
+            normalize_doh_url_input("tls://dns.comss.one")
+        self.assertEqual(extract_dot_hostname_for_entry("https://dns.comss.one/dns-query", ""), "dns.comss.one")
+        self.assertEqual(extract_dot_hostname_for_entry("https://dns.controld.com/p2", ""), "")
+        self.assertEqual(
+            extract_dot_hostname_for_entry("https://dns.controld.com/p2", "tls://p2.freedns.controld.com"),
+            "p2.freedns.controld.com",
+        )
+
+        # 2. Country lock prevents auto-GeoIP overwrite in upsert_node & CLI init-node + LWW sync
+        state_dir = self.tmpdir / "dns_mgmt_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_env_path = state_dir / "state.env"
+        state_env_path.write_text(
+            'BASE_DOMAIN="de-hoster.example.net"\n'
+            'SERVER_IP="45.90.10.20"\n'
+            'SERVER_COUNTRY="RU"\n'
+            'MESH_ROLE="ru_relay"\n',
+            encoding="utf-8",
+        )
+
+        db1 = MeshDB(state_dir / "mesh.db")
+        db2 = MeshDB(self.tmpdir / "peer_dns.db")
+        srv = MeshAPIServer(
+            db1,
+            "node-hoster-1",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=state_dir,
+            users_admin_path="adm-dns-panel",
+            admin_username="rootadmin",
+            admin_password="SuperStrongAdminPassword!",
+            admin_fail_delay_sec=0.0,
+        )
+        srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.actual_port}"
+            adm_base = f"{base}/adm-dns-panel"
+
+            # Initially misclassified by RIPE GeoIP as RU / ru_relay
+            db1.upsert_node(
+                node_id="node-hoster-1",
+                name="VPS-1",
+                role="ru_relay",
+                country_code="RU",
+                public_ip="45.90.10.20",
+                base_domain="de-hoster.example.net",
+                dns_domain="dns.de-hoster.example.net",
+                ip_spki_pin="1izbouYFUe59kEPC_kn6rg",
+            )
+            db1.upsert_node(
+                node_id="node-fi-2",
+                name="Финляндия",
+                role="exit",
+                country_code="FI",
+                public_ip="95.10.20.30",
+                base_domain="fi.example.net",
+                dns_domain="dns.fi.example.net",
+                dns_sort_order=50,
+            )
+            user = db1.create_user(username="sergey", access_code="k7m9-p4x2-v8n3")
+
+            # Admin logs in & fixes node-hoster-1 -> DE / exit via Web Admin /api/dns/node
+            st_login, hdr_login, raw_login = _http_request(
+                f"{adm_base}/api/login",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"username": "rootadmin", "password": "SuperStrongAdminPassword!"}).encode(),
+            )
+            self.assertEqual(st_login, 200)
+            cookie_pair = hdr_login.get("Set-Cookie", "").split(";", 1)[0]
+            csrf_token = json.loads(raw_login)["csrf_token"]
+            adm_hdrs = {
+                "Content-Type": "application/json",
+                "Cookie": cookie_pair,
+                "X-CSRF-Token": csrf_token,
+            }
+
+            st_node, _, raw_node = _http_request(
+                f"{adm_base}/api/dns/node",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps(
+                    {
+                        "node_id": "node-hoster-1",
+                        "name": "Германия (Основной)",
+                        "country_code": "de",
+                        "country_locked": True,
+                        "role": "exit",
+                        "dns_sort_order": 10,
+                        "dns_description": "Быстрый прямой узел",
+                        "dns_hidden": False,
+                        "is_cdn": False,
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_node, 200)
+
+            # Verify state.env on disk was synchronously updated and locked!
+            parsed_env = parse_env_file(state_env_path)
+            self.assertEqual(parsed_env["SERVER_COUNTRY"], "DE")
+            self.assertEqual(parsed_env["SERVER_COUNTRY_LOCKED"], "1")
+            self.assertEqual(parsed_env["MESH_ROLE"], "exit")
+            self.assertEqual(parsed_env["MESH_NODE_NAME"], "Германия (Основной)")
+            self.assertEqual(parsed_env["DNS_NODE_HIDDEN"], "0")
+
+            # Subsequent automated GeoIP upsert_node(role='ru_relay', country_code='RU') MUST NOT overwrite locked DE/exit!
+            after_auto = db1.upsert_node(
+                node_id="node-hoster-1",
+                name="Германия (Основной)",
+                role="ru_relay",
+                country_code="RU",
+                public_ip="45.90.10.20",
+                base_domain="de-hoster.example.net",
+                dns_domain="dns.de-hoster.example.net",
+            )
+            self.assertEqual(after_auto["country_code"], "DE")
+            self.assertEqual(after_auto["role"], "exit")
+            self.assertEqual(after_auto["country_locked"], 1)
+            self.assertEqual(after_auto["dns_sort_order"], 10)
+            self.assertEqual(after_auto["dns_description"], "Быстрый прямой узел")
+
+            # 3. Add 2 external DNS servers via Web Admin (one regular, one custom-path /p2 marked is_cdn=True)
+            st_e1, _, raw_e1 = _http_request(
+                f"{adm_base}/api/dns/external",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps(
+                    {
+                        "action": "create",
+                        "name": "Comss DNS",
+                        "doh_url": "https://dns.comss.one",
+                        "description": "ИИ и игры",
+                        "country_code": "NL",
+                        "is_cdn": False,
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_e1, 200)
+            ext1_id = json.loads(raw_e1)["dns_id"]
+
+            st_e2, _, raw_e2 = _http_request(
+                f"{adm_base}/api/dns/external",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps(
+                    {
+                        "action": "create",
+                        "name": "ControlD Backup",
+                        "doh_url": "https://dns.controld.com/p2",
+                        "description": "Резервный через CDN",
+                        "is_cdn": True,
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_e2, 200)
+            ext2_id = json.loads(raw_e2)["dns_id"]
+
+            # Move ext2 up above ext1 via /api/dns/external action=move
+            st_mv, _, _ = _http_request(
+                f"{adm_base}/api/dns/external",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps({"action": "move", "dns_id": ext2_id, "direction": "up"}).encode(),
+            )
+            self.assertEqual(st_mv, 200)
+
+            # Toggle dns_allow_auto=True via /api/dns/settings
+            st_set, _, raw_set = _http_request(
+                f"{adm_base}/api/dns/settings",
+                method="POST",
+                headers=adm_hdrs,
+                body=json.dumps({"dns_allow_auto": True}).encode(),
+            )
+            self.assertEqual(st_set, 200)
+            self.assertTrue(json.loads(raw_set)["dns_settings"]["dns_allow_auto"])
+
+            # 4. Verify client bootstrap order: Combain nodes (sort 10 -> 50), then External DNS (ext2 -> ext1)
+            st_boot, _, raw_boot = _http_request(
+                f"{base}/api/v1/client/bootstrap",
+                headers={"X-Sub-Token": user["sub_token"]},
+            )
+            self.assertEqual(st_boot, 200)
+            boot = json.loads(raw_boot)
+            self.assertTrue(boot["dns_allow_auto"])
+            ids_order = [item["node_id"] for item in boot["smart_dns"]]
+            self.assertEqual(ids_order, ["node-hoster-1", "node-fi-2", f"ext:{ext2_id}", f"ext:{ext1_id}"])
+
+            ext2_entry = boot["smart_dns"][2]
+            self.assertEqual(ext2_entry["source"], "external")
+            self.assertTrue(ext2_entry["is_cdn"])
+            self.assertEqual(ext2_entry["doh"], "https://dns.controld.com/p2")
+            self.assertEqual(ext2_entry["dot_hostname"], "")
+            self.assertEqual(ext2_entry["ip"], "")
+
+            # 5. Fetch .mobileconfig for custom-path external DoH without IP (`ext:<ext2_id>`)
+            ext2_mcfg_url = boot["ios_mobileconfig_urls"][f"ext:{ext2_id}"]
+            mcfg_qs = urllib.parse.urlsplit(ext2_mcfg_url).query
+            mc_st, _, mc_bytes = _http_request(f"{base}/api/v1/client/apple-doh.mobileconfig?{mcfg_qs}")
+            self.assertEqual(mc_st, 200)
+            plist = plistlib.loads(mc_bytes)
+            dns_settings = plist["PayloadContent"][0]["DNSSettings"]
+            self.assertEqual(dns_settings["ServerURL"], "https://dns.controld.com/p2")
+            self.assertNotIn("ServerAddresses", dns_settings)
+
+            # 6. Hide Combain node from DNS list -> omitted from smart_dns, but kept in mirrors!
+            db1.configure_node("node-hoster-1", dns_hidden=1)
+            _, _, raw_boot_hid = _http_request(
+                f"{base}/api/v1/client/bootstrap",
+                headers={"X-Sub-Token": user["sub_token"]},
+            )
+            boot_hid = json.loads(raw_boot_hid)
+            self.assertNotIn("node-hoster-1", [item["node_id"] for item in boot_hid["smart_dns"]])
+            self.assertIn("https://de-hoster.example.net", boot_hid["mirrors"])
+
+            # 7. Replicate full delta to peer db2 and verify LWW convergence + tombstone deletion
+            stats_first = db2.merge_delta(db1.export_delta(0))
+            self.assertEqual(stats_first["external_dns_applied"], 2)
+            self.assertEqual(stats_first["cluster_settings_applied"], 1)
+            self.assertTrue(db2.get_dns_allow_auto())
+            self.assertEqual(db2.get_node("node-hoster-1")["country_locked"], 1)
+            self.assertEqual(db2.get_node("node-hoster-1")["dns_hidden"], 1)
+            self.assertEqual(len(db2.list_external_dns()), 2)
+
+            # Delete ext1 on db1 and merge to db2
+            db1.delete_external_dns(ext1_id)
+            db2.merge_delta(db1.export_delta(0))
+            self.assertEqual([e["dns_id"] for e in db2.list_external_dns()], [ext2_id])
+
+            # Also verify CLI subcommands: ext-dns-list, ext-dns-add, dns-set-auto, node-configure
+            buf_cli = io.StringIO()
+            with redirect_stdout(buf_cli):
+                rc_add = combain_mesh.main(
+                    [
+                        "--db", str(state_dir / "mesh.db"),
+                        "--state-dir", str(state_dir),
+                        "--json",
+                        "ext-dns-add",
+                        "--name", "CLI Quad9",
+                        "--doh-url", "https://dns.quad9.net/dns-query",
+                        "--country", "CH",
+                        "--no-sync",
+                    ]
+                )
+            self.assertEqual(rc_add, 0)
+            self.assertEqual(json.loads(buf_cli.getvalue())["country_code"], "CH")
+        finally:
+            srv.stop()
+            db1.close()
+            db2.close()
 
 
 if __name__ == "__main__":

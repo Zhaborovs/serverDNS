@@ -22,6 +22,9 @@ Endpoints:
       GET  /<USERS_ADMIN_PATH>/api/overview
       POST /<USERS_ADMIN_PATH>/api/users
       POST /<USERS_ADMIN_PATH>/api/users/action
+      POST /<USERS_ADMIN_PATH>/api/dns/node
+      POST /<USERS_ADMIN_PATH>/api/dns/external
+      POST /<USERS_ADMIN_PATH>/api/dns/settings
       POST /<USERS_ADMIN_PATH>/api/sync-now
 """
 
@@ -56,14 +59,18 @@ from .mesh_db import (
     MeshDB,
     compute_spki_pin_from_cert_der,
     compute_spki_pin_from_pem_file,
+    extract_dot_hostname_for_entry,
     extract_first_pem_cert_der,
     from_base64url_nopad,
     generate_access_code,
     infer_device_name_from_ua,
     normalize_access_code,
+    normalize_doh_url_input,
+    normalize_dot_url_input,
     normalize_username,
     now_ms,
     parse_scram_verifier,
+    sanitize_country_code,
     sanitize_device_name,
     to_base64url_nopad,
     validate_hwid,
@@ -552,24 +559,46 @@ def verify_mobileconfig_ticket(mesh_secret: str, ticket: str) -> tuple[str, str]
 
 def build_apple_doh_mobileconfig(
     *,
-    dns_domain: str,
-    node_name: str,
+    dns_domain: str = "",
+    doh_url: str = "",
+    node_name: str = "",
     public_ip: str = "",
     public_ipv6: str = "",
     sign_cert_dir: Path | None = None,
 ) -> bytes:
     """
     Generate Apple `com.apple.dnsSettings.managed` `.mobileconfig` XML via `plistlib.dumps()`,
+    supporting both standard Combain domains (`dns_domain`) and arbitrary DoH URLs (`doh_url`,
+    including custom paths like `/p2` and entries without static bootstrap IPs),
     with Captive Portal bypass rules and optional Let's Encrypt S/MIME signing (`openssl smime`).
     """
-    clean_dom = dns_domain.strip().lower()
-    if not clean_dom:
-        raise ValueError("dns_domain must not be empty")
-    label = (node_name or clean_dom).strip()
+    raw_doh = (doh_url or "").strip()
+    clean_dom = (dns_domain or "").strip().lower()
+    if raw_doh:
+        server_url = normalize_doh_url_input(raw_doh)
+        parsed = urllib.parse.urlsplit(server_url)
+        host_part = (parsed.hostname or clean_dom or "external").lower()
+        clean_host_slug = re.sub(r"[^a-z0-9.-]+", "-", host_part).strip("-") or "external"
+        has_custom_path = parsed.path not in ("", "/", "/dns-query") or bool(parsed.query)
+        if has_custom_path:
+            path_hash = hashlib.sha256(server_url.encode("utf-8")).hexdigest()[:8]
+            ident_key = f"{clean_host_slug}.{path_hash}"
+            uuid_seed = server_url
+        else:
+            ident_key = clean_host_slug
+            uuid_seed = host_part
+    else:
+        if not clean_dom:
+            raise ValueError("dns_domain or doh_url must not be empty")
+        server_url = f"https://{clean_dom}/dns-query"
+        ident_key = clean_dom
+        uuid_seed = clean_dom
+
+    label = (node_name or clean_dom or ident_key).strip()
 
     dns_settings: dict[str, Any] = {
         "DNSProtocol": "HTTPS",
-        "ServerURL": f"https://{clean_dom}/dns-query",
+        "ServerURL": server_url,
     }
     srv_addrs: list[str] = []
     for cand in (public_ip, public_ipv6):
@@ -585,8 +614,8 @@ def build_apple_doh_mobileconfig(
     profile_dict: dict[str, Any] = {
         "PayloadType": "Configuration",
         "PayloadVersion": 1,
-        "PayloadIdentifier": f"com.combain.smartdns.{clean_dom}",
-        "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-profile:{clean_dom}")),
+        "PayloadIdentifier": f"com.combain.smartdns.{ident_key}",
+        "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-profile:{uuid_seed}")),
         "PayloadDisplayName": f"Combain Smart DNS ({label})",
         "PayloadDescription": (
             "Зашифрованный Smart DNS поверх HTTPS (DoH) с сохранением работы "
@@ -599,8 +628,8 @@ def build_apple_doh_mobileconfig(
             {
                 "PayloadType": "com.apple.dnsSettings.managed",
                 "PayloadVersion": 1,
-                "PayloadIdentifier": f"com.combain.smartdns.{clean_dom}.dnssettings",
-                "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-dnssettings:{clean_dom}")),
+                "PayloadIdentifier": f"com.combain.smartdns.{ident_key}.dnssettings",
+                "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"combain-dnssettings:{uuid_seed}")),
                 "PayloadDisplayName": f"Combain DoH ({label})",
                 "ProhibitDisablement": False,
                 "DNSSettings": dns_settings,
@@ -662,6 +691,44 @@ def build_apple_doh_mobileconfig(
                 pass
 
     return xml_bytes
+
+
+def update_env_file(env_path: Path, updates: dict[str, str]) -> bool:
+    """Safely update or append KEY="VALUE" entries in `/etc/server-combain/state.env`."""
+    if not updates:
+        return False
+    try:
+        lines: list[str] = []
+        if env_path.is_file():
+            lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        else:
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+
+        remaining = {k: str(v).replace('"', "") for k, v in updates.items() if k}
+        new_lines: list[str] = []
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key_part = stripped[7:].strip() if stripped.startswith("export ") else stripped
+                k = key_part.split("=", 1)[0].strip()
+                if k in remaining:
+                    new_lines.append(f'{k}="{remaining.pop(k)}"')
+                    continue
+            new_lines.append(raw_line)
+
+        for k, v in remaining.items():
+            new_lines.append(f'{k}="{v}"')
+
+        tmp_path = env_path.with_suffix(".env.tmp")
+        tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp_path, env_path)
+        return True
+    except Exception:
+        return False
 
 
 def parse_env_file(env_path: Path) -> dict[str, str]:
@@ -1040,6 +1107,12 @@ class _SharedApiContext:
             "BASE_DOMAIN",
             "DNS_DOMAIN",
             "SERVER_IP",
+            "SERVER_IPV6",
+            "SERVER_COUNTRY",
+            "SERVER_COUNTRY_LOCKED",
+            "MESH_ROLE",
+            "MESH_NODE_NAME",
+            "DNS_NODE_HIDDEN",
             "AGH_CUSTOM_DOT_PORT",
             "IP_AUTH_SPKI_PIN",
             "MTPROTO_PORT",
@@ -1051,6 +1124,30 @@ class _SharedApiContext:
             if k in os.environ and os.environ[k]:
                 env_map[k] = os.environ[k]
         return env_map
+
+    def sync_local_node_state_env(self, node: dict[str, Any]) -> None:
+        """Persist local node location/role/visibility changes into `state.env` when present."""
+        target_env: Path | None = None
+        for candidate in (
+            self.state_dir / "state.env",
+            self.db.db_path.parent / "state.env",
+        ):
+            if candidate.is_file():
+                target_env = candidate
+                break
+        if target_env is None:
+            return
+        updates: dict[str, str] = {
+            "MESH_ROLE": str(node.get("role") or "exit"),
+            "SERVER_COUNTRY_LOCKED": "1" if int(node.get("country_locked") or 0) else "0",
+            "DNS_NODE_HIDDEN": "1" if int(node.get("dns_hidden") or 0) else "0",
+        }
+        if str(node.get("name") or "").strip():
+            updates["MESH_NODE_NAME"] = str(node["name"]).strip()
+        cc = str(node.get("country_code") or "").strip().upper()
+        if cc:
+            updates["SERVER_COUNTRY"] = cc
+        update_env_file(target_env, updates)
 
     def resolve_users_admin_path(self, state_env: dict[str, str] | None = None) -> str:
         if self.explicit_users_admin_path is not None:
@@ -1436,11 +1533,20 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
 
         return user, used, None
 
-    def _node_is_dns_capable(self, node: dict[str, Any], local_has_cascade: bool) -> bool:
+    def _node_is_dns_capable(
+        self,
+        node: dict[str, Any],
+        local_has_cascade: bool,
+        total_healthy_nodes: int = 2,
+    ) -> bool:
+        # In single-server standalone mode (no peer nodes in cluster), the server itself MUST always
+        # serve Smart DNS even if GeoIP on a Russian hoster's RIPE block previously marked role='ru_relay'.
+        if total_healthy_nodes <= 1 and str(node.get("node_id") or "") == self.server.local_node_id:
+            return True
         role = str(node.get("role") or "exit")
         if role == "exit":
             return bool(int(node.get("dns_capable") if node.get("dns_capable") is not None else 1))
-        # ru_relay is Smart DNS capable ONLY when cascade to an online exit node is active
+        # ru_relay in a multi-node cluster is Smart DNS capable ONLY when cascade to an online exit node is active
         if str(node.get("node_id") or "") == self.server.local_node_id:
             return local_has_cascade
         return bool(int(node.get("dns_capable") or 0))
@@ -1452,8 +1558,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         local_custom_dot = int(state_env.get("AGH_CUSTOM_DOT_PORT") or 0)
         local_has_cascade = ctx.has_active_local_cascade()
 
-        healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
-        smart_dns: list[dict[str, Any]] = []
+        healthy = list(self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id))
+        # Always place the server the client connected to (local_node_id) FIRST in mirrors!
+        healthy.sort(key=lambda item: 0 if str(item.get("node_id") or "") == self.server.local_node_id else 1)
+        total_healthy = len(healthy)
+        combain_dns_candidates: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
         mirrors: list[Any] = []
         ip_mirrors: list[dict[str, Any]] = []
         primary_https_base = ""
@@ -1481,7 +1590,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 cc = "RU"
             spki_pin = str(n.get("ip_spki_pin") or "").strip() or (local_spki if is_local else "")
             dot_port = int(n.get("custom_dot_port") or 0) or (local_custom_dot if is_local else 0)
-            dns_capable = self._node_is_dns_capable(n, local_has_cascade)
+            dns_capable = self._node_is_dns_capable(n, local_has_cascade, total_healthy)
+            dns_hidden = bool(int(n.get("dns_hidden") or 0))
+            sort_ord = int(n.get("dns_sort_order") if n.get("dns_sort_order") is not None else 100)
+            dns_desc = str(n.get("dns_description") or "")
+            is_cdn = bool(int(n.get("is_cdn") or 0))
 
             if base_dom:
                 dom_url = f"https://{base_dom}"
@@ -1501,26 +1614,36 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     ip_entry["ipv6"] = pub_ipv6
                 ip_mirrors.append(ip_entry)
 
-            if dns_dom or pub_ip:
-                smart_dns.append(
-                    {
-                        "node_id": nid,
-                        "name": str(n.get("name") or ""),
-                        "role": role,
-                        "country_code": cc,
-                        "dns_capable": dns_capable,
-                        "ip": pub_ip,
-                        "ipv6": pub_ipv6,
-                        "doh": f"https://{dns_dom}/dns-query" if dns_dom else "",
-                        "dot": f"tls://{dns_dom}" if dns_dom else "",
-                        "dot_hostname": dns_dom,
-                        "custom_dot_port": dot_port,
-                    }
+            if not dns_hidden and (dns_dom or pub_ip):
+                node_name = str(n.get("name") or "")
+                combain_dns_candidates.append(
+                    (
+                        (sort_ord, 0 if role == "exit" else 1, 0 if is_local else 1, node_name.lower()),
+                        {
+                            "node_id": nid,
+                            "name": node_name,
+                            "source": "combain",
+                            "description": dns_desc,
+                            "is_cdn": is_cdn,
+                            "sort_order": sort_ord,
+                            "role": role,
+                            "country_code": cc,
+                            "dns_capable": dns_capable,
+                            "ip": pub_ip,
+                            "ipv6": pub_ipv6,
+                            "doh": f"https://{dns_dom}/dns-query" if dns_dom else "",
+                            "dot": f"tls://{dns_dom}" if dns_dom else "",
+                            "dot_hostname": dns_dom,
+                            "custom_dot_port": dot_port,
+                        },
+                    )
                 )
 
+        combain_dns_candidates.sort(key=lambda pair: pair[0])
+        smart_dns: list[dict[str, Any]] = [entry for _, entry in combain_dns_candidates]
         mirrors.extend(ip_mirrors)
 
-        if not smart_dns:
+        if not healthy:
             cfg_dom = (state_env.get("BASE_DOMAIN") or "").strip()
             cfg_dns_dom = (state_env.get("DNS_DOMAIN") or "").strip() or cfg_dom
             cfg_ip = (state_env.get("SERVER_IP") or "").strip()
@@ -1529,31 +1652,37 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             cfg_cc = (
                 state_env.get("MESH_COUNTRY_CODE")
                 or state_env.get("SERVER_COUNTRY_CODE")
+                or state_env.get("SERVER_COUNTRY")
                 or ""
             ).strip().upper()
             if not cfg_cc and cfg_role == "ru_relay":
                 cfg_cc = "RU"
+            cfg_hidden = (state_env.get("DNS_NODE_HIDDEN") or "0").strip() == "1"
             if cfg_dns_dom or cfg_ip:
                 nid = self.server.local_node_id or "local"
                 fallback_name = (
                     state_env.get("MESH_NODE_NAME") or cfg_dom or cfg_ip or "Основной сервер"
                 ).strip()
-                dns_cap = (cfg_role == "exit") or local_has_cascade
-                smart_dns.append(
-                    {
-                        "node_id": nid,
-                        "name": fallback_name,
-                        "role": cfg_role,
-                        "country_code": cfg_cc,
-                        "dns_capable": dns_cap,
-                        "ip": cfg_ip,
-                        "ipv6": cfg_ipv6,
-                        "doh": f"https://{cfg_dns_dom}/dns-query" if cfg_dns_dom else "",
-                        "dot": f"tls://{cfg_dns_dom}" if cfg_dns_dom else "",
-                        "dot_hostname": cfg_dns_dom,
-                        "custom_dot_port": local_custom_dot,
-                    }
-                )
+                if not cfg_hidden:
+                    smart_dns.append(
+                        {
+                            "node_id": nid,
+                            "name": fallback_name,
+                            "source": "combain",
+                            "description": "",
+                            "is_cdn": False,
+                            "sort_order": 100,
+                            "role": cfg_role,
+                            "country_code": cfg_cc,
+                            "dns_capable": True,
+                            "ip": cfg_ip,
+                            "ipv6": cfg_ipv6,
+                            "doh": f"https://{cfg_dns_dom}/dns-query" if cfg_dns_dom else "",
+                            "dot": f"tls://{cfg_dns_dom}" if cfg_dns_dom else "",
+                            "dot_hostname": cfg_dns_dom,
+                            "custom_dot_port": local_custom_dot,
+                        }
+                    )
                 if cfg_dom:
                     dom_url = f"https://{cfg_dom}"
                     if dom_url not in mirrors:
@@ -1569,6 +1698,32 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                         ip_entry_fb["ipv6"] = cfg_ipv6
                     mirrors.append(ip_entry_fb)
 
+        # Append active admin-configured external DNS servers (sorted by sort_order ASC, name ASC)
+        for ext in self.server.db.list_external_dns(include_deleted=False, only_enabled=True):
+            ext_doh = str(ext.get("doh_url") or "").strip()
+            if not ext_doh:
+                continue
+            ext_dot = str(ext.get("dot_url") or "").strip()
+            smart_dns.append(
+                {
+                    "node_id": f"ext:{ext['dns_id']}",
+                    "name": str(ext.get("name") or ""),
+                    "source": "external",
+                    "description": str(ext.get("description") or ""),
+                    "is_cdn": bool(int(ext.get("is_cdn") or 0)),
+                    "sort_order": int(ext.get("sort_order") if ext.get("sort_order") is not None else 100),
+                    "role": "exit",
+                    "country_code": str(ext.get("country_code") or "").strip().upper(),
+                    "dns_capable": True,
+                    "ip": str(ext.get("ip") or "").strip(),
+                    "ipv6": str(ext.get("ipv6") or "").strip(),
+                    "doh": ext_doh,
+                    "dot": ext_dot,
+                    "dot_hostname": extract_dot_hostname_for_entry(ext_doh, ext_dot),
+                    "custom_dot_port": 0,
+                }
+            )
+
         if not primary_https_base:
             cfg_dom = (state_env.get("BASE_DOMAIN") or "").strip()
             cfg_ip = (state_env.get("SERVER_IP") or "").strip()
@@ -1581,8 +1736,9 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
 
         ios_urls: dict[str, str] = {}
         primary_ios_url = ""
+        fallback_cdn_ios_url = ""
         for entry in smart_dns:
-            if not entry["dns_capable"] or not entry["dot_hostname"]:
+            if not entry["dns_capable"] or not (entry.get("doh") or entry.get("dot_hostname")):
                 continue
             nid = entry["node_id"]
             ticket = create_mobileconfig_ticket(self.server.mesh_secret, user["user_id"], nid)
@@ -1591,8 +1747,12 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 + urllib.parse.urlencode({"ticket": ticket, "node": nid})
             )
             ios_urls[nid] = m_url
-            if not primary_ios_url:
+            if not entry.get("is_cdn") and not primary_ios_url:
                 primary_ios_url = m_url
+            elif not fallback_cdn_ios_url:
+                fallback_cdn_ios_url = m_url
+        if not primary_ios_url:
+            primary_ios_url = fallback_cdn_ios_url
 
         telegram_info = self._build_telegram_info(state_env, healthy)
         awg_uri = self._read_awg_vpn_uri()
@@ -1608,6 +1768,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 "can_self_reset_devices": self.server.db.can_user_self_reset(user),
             },
             "smart_dns": smart_dns,
+            "dns_allow_auto": self.server.db.get_dns_allow_auto(),
             "mirrors": mirrors,
             "sub_url": f"{primary_https_base}/u/{sub_tok}",
             "sub_json_url": f"{primary_https_base}/u-json/{sub_tok}",
@@ -2129,6 +2290,18 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             self._handle_admin_user_action(data, headers)
             return
 
+        if sub_path == "/api/dns/node":
+            self._handle_admin_dns_node(data, headers)
+            return
+
+        if sub_path == "/api/dns/external":
+            self._handle_admin_dns_external(data, headers)
+            return
+
+        if sub_path == "/api/dns/settings":
+            self._handle_admin_dns_settings(data, headers)
+            return
+
         self._send_json(404, {"error": "not_found"}, headers)
 
     def _admin_host_and_spki(self) -> tuple[str, str, str]:
@@ -2221,19 +2394,58 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
     def _build_admin_overview(self) -> dict[str, Any]:
         host, https_base, uri_spki = self._admin_host_and_spki()
         local_has_cascade = self.server.ctx.has_active_local_cascade()
+        total_healthy = len(self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id))
+        raw_nodes = self.server.db.list_nodes(include_deleted=False)
+        raw_nodes.sort(
+            key=lambda n: (
+                int(n.get("dns_sort_order") if n.get("dns_sort_order") is not None else 100),
+                0 if n["node_id"] == self.server.local_node_id else 1,
+                str(n.get("name") or "").lower(),
+            )
+        )
         nodes_out = []
-        for n in self.server.db.list_nodes(include_deleted=False):
+        for n in raw_nodes:
+            is_loc = n["node_id"] == self.server.local_node_id
             nodes_out.append(
                 {
                     "node_id": n["node_id"],
                     "name": n["name"],
                     "role": n["role"],
                     "country_code": n.get("country_code") or ("RU" if n["role"] == "ru_relay" else ""),
-                    "status": "online" if n["node_id"] == self.server.local_node_id else n["status"],
+                    "country_locked": bool(int(n.get("country_locked") or 0)),
+                    "status": "online" if is_loc else n["status"],
                     "public_ip": n["public_ip"],
                     "base_domain": n["base_domain"],
+                    "dns_domain": n.get("dns_domain") or n["base_domain"] or "",
                     "last_seen": int(n["last_seen"]),
-                    "dns_capable": self._node_is_dns_capable(n, local_has_cascade),
+                    "dns_capable": self._node_is_dns_capable(n, local_has_cascade, total_healthy),
+                    "dns_hidden": bool(int(n.get("dns_hidden") or 0)),
+                    "dns_sort_order": int(n.get("dns_sort_order") if n.get("dns_sort_order") is not None else 100),
+                    "dns_description": n.get("dns_description") or "",
+                    "is_cdn": bool(int(n.get("is_cdn") or 0)),
+                    "is_local": is_loc,
+                }
+            )
+
+        ext_out = []
+        for ext in self.server.db.list_external_dns(include_deleted=False, only_enabled=False):
+            ext_doh = str(ext.get("doh_url") or "")
+            ext_dot = str(ext.get("dot_url") or "")
+            ext_out.append(
+                {
+                    "dns_id": ext["dns_id"],
+                    "name": ext["name"],
+                    "description": ext.get("description") or "",
+                    "country_code": ext.get("country_code") or "",
+                    "doh_url": ext_doh,
+                    "dot_url": ext_dot,
+                    "dot_hostname": extract_dot_hostname_for_entry(ext_doh, ext_dot) if ext_doh else "",
+                    "ip": ext.get("ip") or "",
+                    "ipv6": ext.get("ipv6") or "",
+                    "is_cdn": bool(int(ext.get("is_cdn") or 0)),
+                    "enabled": bool(int(ext.get("enabled") if ext.get("enabled") is not None else 1)),
+                    "sort_order": int(ext.get("sort_order") if ext.get("sort_order") is not None else 100),
+                    "updated_at": int(ext.get("updated_at") or 0),
                 }
             )
 
@@ -2249,8 +2461,177 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 "next_suggested_code": generate_access_code(),
             },
             "nodes": nodes_out,
+            "external_dns": ext_out,
+            "dns_settings": {
+                "dns_allow_auto": self.server.db.get_dns_allow_auto(),
+            },
             "users": users_out,
         }
+
+    def _handle_admin_dns_node(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        target_nid = str(data.get("node_id") or self.server.local_node_id or "").strip()
+        if not target_nid:
+            self._send_json(400, {"ok": False, "error": "missing_node_id"}, headers)
+            return
+
+        kwargs: dict[str, Any] = {}
+        if "name" in data and data["name"] is not None:
+            kwargs["name"] = str(data["name"])
+        if "country_code" in data and data["country_code"] is not None:
+            kwargs["country_code"] = str(data["country_code"])
+        if "country_locked" in data and data["country_locked"] is not None:
+            kwargs["country_locked"] = 1 if bool(data["country_locked"]) else 0
+        if "role" in data and data["role"] is not None:
+            kwargs["role"] = str(data["role"])
+        if "dns_hidden" in data and data["dns_hidden"] is not None:
+            kwargs["dns_hidden"] = 1 if bool(data["dns_hidden"]) else 0
+        if "is_cdn" in data and data["is_cdn"] is not None:
+            kwargs["is_cdn"] = 1 if bool(data["is_cdn"]) else 0
+        if "dns_sort_order" in data and data["dns_sort_order"] is not None:
+            try:
+                kwargs["dns_sort_order"] = int(data["dns_sort_order"])
+            except (TypeError, ValueError):
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_sort_order", "message": "Порядок сортировки должен быть числом."},
+                    headers,
+                )
+                return
+        if "dns_description" in data and data["dns_description"] is not None:
+            kwargs["dns_description"] = str(data["dns_description"])
+
+        try:
+            updated = self.server.db.configure_node(target_nid, **kwargs)
+        except KeyError:
+            self._send_json(404, {"ok": False, "error": "node_not_found"}, headers)
+            return
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "invalid_params", "message": str(exc)}, headers)
+            return
+
+        if updated["node_id"] == self.server.local_node_id:
+            self.server.ctx.sync_local_node_state_env(updated)
+
+        self._trigger_post_admin_sync()
+        self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+
+    def _handle_admin_dns_external(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        action = str(data.get("action") or "").strip().lower()
+        if action == "create":
+            existing = self.server.db.list_external_dns(include_deleted=False, only_enabled=False)
+            raw_order = data.get("sort_order")
+            if raw_order is None or str(raw_order).strip() == "":
+                max_ord = max((int(item.get("sort_order") or 0) for item in existing), default=90)
+                sort_ord = max_ord + 10
+            else:
+                try:
+                    sort_ord = int(raw_order)
+                except (TypeError, ValueError):
+                    sort_ord = 100
+            try:
+                created = self.server.db.upsert_external_dns(
+                    name=str(data.get("name") or ""),
+                    doh_url=str(data.get("doh_url") or ""),
+                    description=str(data.get("description") or ""),
+                    country_code=str(data.get("country_code") or ""),
+                    dot_url=str(data.get("dot_url") or ""),
+                    ip=str(data.get("ip") or ""),
+                    ipv6=str(data.get("ipv6") or ""),
+                    is_cdn=1 if bool(data.get("is_cdn")) else 0,
+                    enabled=0 if data.get("enabled") is False else 1,
+                    sort_order=sort_ord,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": "invalid_external_dns", "message": str(exc)}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(
+                200,
+                {"ok": True, "dns_id": created["dns_id"], "overview": self._build_admin_overview()},
+                headers,
+            )
+            return
+
+        dns_id = str(data.get("dns_id") or "").strip()
+        if not dns_id:
+            self._send_json(400, {"ok": False, "error": "missing_dns_id"}, headers)
+            return
+
+        if action == "update":
+            upd_kwargs: dict[str, Any] = {}
+            for key in ("name", "description", "country_code", "doh_url", "dot_url", "ip", "ipv6"):
+                if key in data and data[key] is not None:
+                    upd_kwargs[key] = str(data[key])
+            if "is_cdn" in data and data["is_cdn"] is not None:
+                upd_kwargs["is_cdn"] = 1 if bool(data["is_cdn"]) else 0
+            if "enabled" in data and data["enabled"] is not None:
+                upd_kwargs["enabled"] = 1 if bool(data["enabled"]) else 0
+            if "sort_order" in data and data["sort_order"] is not None and str(data["sort_order"]).strip() != "":
+                try:
+                    upd_kwargs["sort_order"] = int(data["sort_order"])
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "invalid_sort_order"}, headers)
+                    return
+            try:
+                updated = self.server.db.update_external_dns(dns_id, **upd_kwargs)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": "invalid_external_dns", "message": str(exc)}, headers)
+                return
+            if not updated:
+                self._send_json(404, {"ok": False, "error": "external_dns_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+            return
+
+        if action == "toggle_enabled":
+            updated = self.server.db.update_external_dns(dns_id, enabled=1 if bool(data.get("enabled")) else 0)
+            if not updated:
+                self._send_json(404, {"ok": False, "error": "external_dns_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+            return
+
+        if action == "move":
+            direction = str(data.get("direction") or "").strip().lower()
+            items = self.server.db.list_external_dns(include_deleted=False, only_enabled=False)
+            clean_target = dns_id[4:] if dns_id.startswith("ext:") else dns_id
+            idx = next((i for i, it in enumerate(items) if it["dns_id"] == clean_target), -1)
+            if idx < 0:
+                self._send_json(404, {"ok": False, "error": "external_dns_not_found"}, headers)
+                return
+            swap_idx = idx - 1 if direction == "up" else (idx + 1 if direction == "down" else idx)
+            if 0 <= swap_idx < len(items) and swap_idx != idx:
+                items[idx], items[swap_idx] = items[swap_idx], items[idx]
+                for pos, it in enumerate(items):
+                    desired_order = (pos + 1) * 10
+                    if int(it.get("sort_order") or 0) != desired_order:
+                        self.server.db.update_external_dns(it["dns_id"], sort_order=desired_order)
+                self._trigger_post_admin_sync()
+            self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+            return
+
+        if action == "delete":
+            deleted = self.server.db.delete_external_dns(dns_id)
+            if not deleted:
+                self._send_json(404, {"ok": False, "error": "external_dns_not_found"}, headers)
+                return
+            self._trigger_post_admin_sync()
+            self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+            return
+
+        self._send_json(400, {"ok": False, "error": "unknown_action"}, headers)
+
+    def _handle_admin_dns_settings(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        allow_auto = bool(data.get("dns_allow_auto"))
+        self.server.db.set_dns_allow_auto(allow_auto)
+        self._trigger_post_admin_sync()
+        self._send_json(
+            200,
+            {"ok": True, "dns_settings": {"dns_allow_auto": self.server.db.get_dns_allow_auto()}},
+            headers,
+        )
 
     def _trigger_post_admin_sync(self) -> None:
         if self.server.sync_engine is not None:
@@ -2531,23 +2912,82 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     return
 
             assert user is not None
+            state_env = self.server.ctx.load_state_env()
+            local_base_dom = str(state_env.get("BASE_DOMAIN") or "").strip()
+            if not local_base_dom and self.server.local_node_id:
+                ln = self.server.db.get_node(self.server.local_node_id)
+                if ln:
+                    local_base_dom = str(ln.get("base_domain") or "").strip()
+
+            if req_node_id.startswith("ext:"):
+                ext = self.server.db.get_external_dns(req_node_id)
+                if (
+                    not ext
+                    or int(ext.get("deleted") or 0) != 0
+                    or int(ext.get("enabled") if ext.get("enabled") is not None else 1) != 1
+                ):
+                    self._send_json(404, {"error": "external_dns_not_found"})
+                    return
+                ext_doh = str(ext.get("doh_url") or "").strip()
+                ext_dot = str(ext.get("dot_url") or "").strip()
+                sign_dir = self.server.ctx.letsencrypt_live_dir / local_base_dom if local_base_dom else None
+                mcfg_bytes = build_apple_doh_mobileconfig(
+                    dns_domain=extract_dot_hostname_for_entry(ext_doh, ext_dot),
+                    doh_url=ext_doh,
+                    node_name=str(ext.get("name") or ext_doh),
+                    public_ip=str(ext.get("ip") or ""),
+                    public_ipv6=str(ext.get("ipv6") or ""),
+                    sign_cert_dir=sign_dir,
+                )
+                self._send_bytes(
+                    200,
+                    mcfg_bytes,
+                    "application/x-apple-aspen-config",
+                    {"Content-Disposition": 'attachment; filename="combain-dns.mobileconfig"'},
+                )
+                return
+
             local_has_cascade = self.server.ctx.has_active_local_cascade()
             healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
+            total_healthy = len(healthy)
             target_node: dict[str, Any] | None = None
             for n in healthy:
-                if not self._node_is_dns_capable(n, local_has_cascade):
+                if not self._node_is_dns_capable(n, local_has_cascade, total_healthy):
                     continue
                 if req_node_id and n["node_id"] == req_node_id:
                     target_node = n
                     break
-                if target_node is None:
+                if not req_node_id and int(n.get("dns_hidden") or 0) == 0 and target_node is None:
                     target_node = n
+
+            if target_node is None and not req_node_id:
+                ext_list = self.server.db.list_external_dns(include_deleted=False, only_enabled=True)
+                if ext_list:
+                    ext0 = ext_list[0]
+                    ext0_doh = str(ext0.get("doh_url") or "").strip()
+                    ext0_dot = str(ext0.get("dot_url") or "").strip()
+                    sign_dir = self.server.ctx.letsencrypt_live_dir / local_base_dom if local_base_dom else None
+                    mcfg_bytes = build_apple_doh_mobileconfig(
+                        dns_domain=extract_dot_hostname_for_entry(ext0_doh, ext0_dot),
+                        doh_url=ext0_doh,
+                        node_name=str(ext0.get("name") or ext0_doh),
+                        public_ip=str(ext0.get("ip") or ""),
+                        public_ipv6=str(ext0.get("ipv6") or ""),
+                        sign_cert_dir=sign_dir,
+                    )
+                    self._send_bytes(
+                        200,
+                        mcfg_bytes,
+                        "application/x-apple-aspen-config",
+                        {"Content-Disposition": 'attachment; filename="combain-dns.mobileconfig"'},
+                    )
+                    return
 
             if target_node is None:
                 self._send_json(404, {"error": "no_dns_capable_node"})
                 return
 
-            base_dom = str(target_node.get("base_domain") or "").strip()
+            base_dom = str(target_node.get("base_domain") or "").strip() or local_base_dom
             dns_dom = str(target_node.get("dns_domain") or "").strip() or base_dom
             if not dns_dom:
                 self._send_json(404, {"error": "dns_domain_not_configured"})

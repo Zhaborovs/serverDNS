@@ -48,7 +48,7 @@ mod_service_update_local() {
         v6="$(detect_server_ipv6 || true)"
         [[ -n "$v6" ]] && state_set "SERVER_IPV6" "$v6"
     fi
-    if [[ -z "${SERVER_COUNTRY:-}" ]] && declare -f detect_server_country >/dev/null 2>&1; then
+    if [[ "${SERVER_COUNTRY_LOCKED:-0}" != "1" && -z "${SERVER_COUNTRY:-}" ]] && declare -f detect_server_country >/dev/null 2>&1; then
         local cc=""
         cc="$(detect_server_country || true)"
         [[ -n "$cc" ]] && state_set "SERVER_COUNTRY" "$cc"
@@ -172,7 +172,7 @@ mod_service_health_status() {
 mod_service_set_country() {
     state_load_silent
     echo ""
-    echo -e "Текущий код страны (флаг в подписке): ${GREEN}${SERVER_COUNTRY:-не задан}${NC}"
+    echo -e "Текущий код страны (флаг в подписке и DNS): ${GREEN}${SERVER_COUNTRY:-не задан}${NC} (замок GeoIP: ${YELLOW}${SERVER_COUNTRY_LOCKED:-0}${NC})"
     echo "Примеры: US (🇺🇸 США), DE (🇩🇪 Германия), NL (🇳🇱 Нидерланды), FI (🇫🇮 Финляндия), RU (🇷🇺 Россия), SE (🇸🇪), GB (🇬🇧)"
     local new_cc
     read -rp "Введите 2-буквенный ISO-код страны [US]: " new_cc
@@ -182,13 +182,21 @@ mod_service_set_country() {
         return 1
     fi
     state_set "SERVER_COUNTRY" "$new_cc"
+    state_set "SERVER_COUNTRY_LOCKED" "1"
+    if [[ -f "${STATE_DIR}/mesh.db" && -f "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" ]]; then
+        MESH_SECRET="${MESH_SECRET:-}" python3 "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" node-configure \
+            --state-dir "${STATE_DIR}" \
+            --node local \
+            --country "$new_cc" \
+            --lock-country 1 >/dev/null 2>&1 || true
+    fi
     if declare -f mod_xray_update_subscription >/dev/null 2>&1; then
         mod_xray_update_subscription || true
     fi
     if declare -f mod_dashboard_save_summary >/dev/null 2>&1; then
         mod_dashboard_save_summary
     fi
-    log_ok "Страна сервера обновлена на '${new_cc}'. Подписки /sub/ и /sub-json/ пересобраны!"
+    log_ok "Страна сервера зафиксирована на '${new_cc}' (SERVER_COUNTRY_LOCKED=1). Авто-GeoIP не перетрёт её при обновлениях!"
 }
 
 mod_service_menu() {
@@ -202,9 +210,10 @@ mod_service_menu() {
         echo " 2) Синхронно обновить ВЕСЬ кластер Combain-Mesh (этот сервер + все онлайн-ноды)"
         echo " 3) Обновить Docker-образы (Nginx, 3x-ui, MTProto, SOCKS5)"
         echo " 4) Статус всех служб, контейнеров и портов"
-        echo " 5) Сменить страну / флаг сервера в подписке (текущая: ${SERVER_COUNTRY:-авто})"
+        echo " 5) Сменить страну / флаг сервера в подписке (текущая: ${SERVER_COUNTRY:-авто}, замок: ${SERVER_COUNTRY_LOCKED:-0})"
+        echo " 6) Локация, роль этого сервера и список DNS (синхронно с Веб-админкой)"
         echo " 0) Назад в главное меню"
-        read -rp "Выберите действие [0-5]: " svc_choice
+        read -rp "Выберите действие [0-6]: " svc_choice
 
         case "$svc_choice" in
             1) run_menu_safe mod_service_update_local ;;
@@ -212,6 +221,11 @@ mod_service_menu() {
             3) run_menu_safe mod_service_update_docker ;;
             4) run_menu_safe mod_service_health_status ;;
             5) run_menu_safe mod_service_set_country ;;
+            6)
+                if declare -f mod_mesh_dns_and_location_menu >/dev/null 2>&1; then
+                    mod_mesh_dns_and_location_menu
+                fi
+                ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac

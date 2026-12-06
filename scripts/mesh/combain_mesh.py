@@ -35,6 +35,7 @@ if __package__ in (None, ""):
         build_comb_uri,
         format_telegram_access_card,
         parse_env_file,
+        update_env_file,
     )
     from scripts.mesh.mesh_db import (
         MeshDB,
@@ -59,6 +60,7 @@ else:
         build_comb_uri,
         format_telegram_access_card,
         parse_env_file,
+        update_env_file,
     )
     from .mesh_db import (
         MeshDB,
@@ -236,22 +238,49 @@ def decode_invite_token(token: str) -> dict[str, Any]:
     return data
 
 
+def _sync_local_node_to_state_env(args: argparse.Namespace, node: dict[str, Any]) -> None:
+    """Persist local node's locked country/role/name/DNS visibility back into state.env if present."""
+    sdir = _resolve_state_dir(args)
+    if not sdir:
+        return
+    env_file = sdir / "state.env"
+    if not env_file.is_file():
+        return
+    updates: dict[str, str] = {
+        "MESH_ROLE": str(node.get("role") or "exit"),
+        "DNS_NODE_HIDDEN": "1" if int(node.get("dns_hidden") or 0) else "0",
+    }
+    if node.get("name"):
+        updates["MESH_NODE_NAME"] = str(node["name"])
+    cc = str(node.get("country_code") or "").strip().upper()
+    if cc:
+        updates["SERVER_COUNTRY"] = cc
+    if int(node.get("country_locked") or 0):
+        updates["SERVER_COUNTRY_LOCKED"] = "1"
+    update_env_file(env_file, updates)
+
+
 def cmd_init_node(args: argparse.Namespace) -> int:
     db_path = _resolve_db_path(args)
-    role = args.role
-    detected_cc = ""
-    country_code = (getattr(args, "country", "") or "").strip().upper()
-    if role == "auto":
-        role, detected_cc = detect_role_by_geoip()
-        if not country_code and detected_cc != "UNKNOWN":
-            country_code = detected_cc
+    sdir = _resolve_state_dir(args)
+    env_map = parse_env_file(sdir / "state.env") if sdir and (sdir / "state.env").is_file() else {}
+    env_locked = (
+        os.environ.get("SERVER_COUNTRY_LOCKED") == "1"
+        or env_map.get("SERVER_COUNTRY_LOCKED") == "1"
+    )
+
+    arg_cc_locked = getattr(args, "country_locked", None)
+    country_locked_val: int | None = (
+        int(arg_cc_locked)
+        if arg_cc_locked is not None
+        else (1 if env_locked else None)
+    )
 
     ip_spki_pin = (
         getattr(args, "ip_spki_pin", "")
         or os.environ.get("IP_AUTH_SPKI_PIN", "")
     ).strip()
     if not ip_spki_pin:
-        sdir = _resolve_state_dir(args)
         cand_crt = (sdir / "nginx" / "conf.d" / "ip_auth.crt") if sdir else DEFAULT_IP_AUTH_CERT_PATH
         ip_spki_pin = compute_spki_pin_from_pem_file(cand_crt) or compute_spki_pin_from_pem_file(
             DEFAULT_IP_AUTH_CERT_PATH
@@ -264,15 +293,48 @@ def cmd_init_node(args: argparse.Namespace) -> int:
     )
     raw_dns_cap = getattr(args, "dns_capable", None)
     dns_cap_val: int | None = int(raw_dns_cap) if raw_dns_cap is not None else None
+    raw_dns_hidden = getattr(args, "dns_hidden", None)
+    dns_hidden_val: int | None = int(raw_dns_hidden) if raw_dns_hidden is not None else None
+    raw_is_cdn = getattr(args, "is_cdn", None)
+    is_cdn_val: int | None = int(raw_is_cdn) if raw_is_cdn is not None else None
+    raw_sort_order = getattr(args, "sort_order", None)
+    sort_order_val: int | None = int(raw_sort_order) if raw_sort_order is not None else None
+    raw_desc = getattr(args, "description", None)
 
     with MeshDB(db_path) as db:
+        target_nid = args.node_id or db.get_meta("local_node_id") or None
+        existing_node = db.get_node(target_nid) if target_nid else None
+        db_locked = bool(existing_node and int(existing_node.get("country_locked") or 0) == 1)
+
+        role = args.role
+        detected_cc = ""
+        country_code = (getattr(args, "country", "") or "").strip().upper()
+
+        if db_locked and arg_cc_locked is None:
+            # Honour locked role & country from MeshDB without calling external GeoIP
+            role = str(existing_node["role"])  # type: ignore[index]
+            country_code = str(existing_node.get("country_code") or "")  # type: ignore[union-attr]
+        elif env_locked and role == "auto":
+            env_role = (os.environ.get("MESH_ROLE") or env_map.get("MESH_ROLE") or "").strip()
+            env_cc = (country_code or os.environ.get("SERVER_COUNTRY") or env_map.get("SERVER_COUNTRY") or "").strip().upper()
+            country_code = env_cc
+            if env_role in ("exit", "ru_relay"):
+                role = env_role
+            else:
+                role = "ru_relay" if env_cc == "RU" else "exit"
+        elif role == "auto":
+            role, detected_cc = detect_role_by_geoip()
+            if not country_code and detected_cc != "UNKNOWN":
+                country_code = detected_cc
+
         node = db.upsert_node(
-            node_id=args.node_id or db.get_meta("local_node_id") or None,
+            node_id=target_nid,
             name=args.name,
             role=role,
             public_ip=args.public_ip,
             public_ipv6=getattr(args, "public_ipv6", ""),
             country_code=country_code,
+            country_locked=country_locked_val,
             mesh_ip=args.mesh_ip,
             base_domain=args.base_domain,
             dns_domain=args.dns_domain,
@@ -285,6 +347,10 @@ def cmd_init_node(args: argparse.Namespace) -> int:
             ip_spki_pin=ip_spki_pin,
             custom_dot_port=custom_dot_port,
             dns_capable=dns_cap_val,
+            dns_hidden=dns_hidden_val,
+            dns_sort_order=sort_order_val,
+            dns_description=raw_desc,
+            is_cdn=is_cdn_val,
             status="online",
             last_seen=now_ms(),
         )
@@ -297,6 +363,7 @@ def cmd_init_node(args: argparse.Namespace) -> int:
         arg_port = getattr(args, "port", None)
         if arg_port is not None:
             db.set_meta("api_port", str(arg_port))
+        _sync_local_node_to_state_env(args, node)
         if getattr(args, "json", False):
             out = dict(node)
             if detected_cc:
@@ -807,11 +874,177 @@ def cmd_node_list(args: argparse.Namespace) -> int:
             else:
                 for n in nodes:
                     state = "deleted" if n["deleted"] else n["status"]
+                    cc = str(n.get("country_code") or "??")
+                    lock_s = "locked" if int(n.get("country_locked") or 0) else "auto"
+                    vis_s = "hidden" if int(n.get("dns_hidden") or 0) else "visible"
                     print(
                         f"{n['name'] or n['node_id']:<18} role={n['role']:<8} "
-                        f"status={state:<8} mesh_ip={n['mesh_ip']:<16} "
-                        f"domain={n['base_domain']}"
+                        f"country={cc}({lock_s:<6}) dns={vis_s:<7} order={int(n.get('dns_sort_order') or 100):<4} "
+                        f"status={state:<8} domain={n['base_domain']}"
                     )
+    return 0
+
+
+def cmd_node_configure(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    with MeshDB(db_path) as db:
+        local_nid = db.get_meta("local_node_id", "")
+        target = (args.node or "local").strip()
+        try:
+            node = db.configure_node(
+                target,
+                name=args.name,
+                country_code=args.country,
+                country_locked=args.lock_country,
+                role=args.role,
+                dns_hidden=args.dns_hidden,
+                is_cdn=args.is_cdn,
+                dns_sort_order=args.sort_order,
+                dns_description=args.description,
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"[ERR] {exc}", file=sys.stderr)
+            return 1
+
+        if local_nid and str(node["node_id"]) == local_nid:
+            _sync_local_node_to_state_env(args, node)
+
+        if not args.no_sync:
+            _push_to_peers_best_effort(db, args)
+
+        if getattr(args, "json", False):
+            print(json.dumps(node, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[OK] Node configured: name={node['name']} id={node['node_id']} "
+                f"country={node.get('country_code') or '-'} (locked={node.get('country_locked')}) "
+                f"role={node['role']} dns_hidden={node.get('dns_hidden')} order={node.get('dns_sort_order')}"
+            )
+    return 0
+
+
+def cmd_ext_dns_list(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    with MeshDB(db_path) as db:
+        entries = db.list_external_dns(include_deleted=args.all)
+        allow_auto = db.get_dns_allow_auto()
+        if getattr(args, "json", False):
+            print(json.dumps(entries, ensure_ascii=False, indent=2))
+        else:
+            print(f"Auto-select option in client: {'ENABLED' if allow_auto else 'DISABLED'}")
+            if not entries:
+                print("(no external DNS servers configured)")
+            else:
+                for idx, e in enumerate(entries, 1):
+                    st = "deleted" if e["deleted"] else ("enabled" if e["enabled"] else "disabled")
+                    cdn_tag = " [CDN]" if int(e.get("is_cdn") or 0) else ""
+                    cc_tag = f"[{e['country_code']}] " if e.get("country_code") else ""
+                    print(
+                        f"  {idx}) {cc_tag}{e['name']}{cdn_tag} (id={e['dns_id']}, order={e['sort_order']}, {st})\n"
+                        f"     DoH: {e['doh_url']}"
+                        + (f" | DoT: {e['dot_url']}" if e.get("dot_url") else "")
+                        + (f" | IP: {e['ip']}" if e.get("ip") else "")
+                        + (f"\n     Описание: {e['description']}" if e.get("description") else "")
+                    )
+    return 0
+
+
+def cmd_ext_dns_add(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    with MeshDB(db_path) as db:
+        try:
+            entry = db.upsert_external_dns(
+                dns_id=args.dns_id or None,
+                name=args.name,
+                doh_url=args.doh_url,
+                description=args.description,
+                country_code=args.country,
+                dot_url=args.dot_url,
+                ip=args.ip,
+                ipv6=args.ipv6,
+                is_cdn=args.is_cdn,
+                enabled=args.enabled,
+                sort_order=args.sort_order,
+            )
+        except ValueError as exc:
+            print(f"[ERR] {exc}", file=sys.stderr)
+            return 1
+
+        if not args.no_sync:
+            _push_to_peers_best_effort(db, args)
+
+        if getattr(args, "json", False):
+            print(json.dumps(entry, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[OK] External DNS added: id={entry['dns_id']} name={entry['name']} "
+                f"doh={entry['doh_url']} order={entry['sort_order']}"
+            )
+    return 0
+
+
+def cmd_ext_dns_update(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    with MeshDB(db_path) as db:
+        try:
+            entry = db.update_external_dns(
+                args.dns_id,
+                name=args.name,
+                description=args.description,
+                country_code=args.country,
+                doh_url=args.doh_url,
+                dot_url=args.dot_url,
+                ip=args.ip,
+                ipv6=args.ipv6,
+                is_cdn=args.is_cdn,
+                enabled=args.enabled,
+                sort_order=args.sort_order,
+            )
+        except ValueError as exc:
+            print(f"[ERR] {exc}", file=sys.stderr)
+            return 1
+
+        if not entry:
+            print(f"[ERR] External DNS not found: {args.dns_id}", file=sys.stderr)
+            return 1
+
+        if not args.no_sync:
+            _push_to_peers_best_effort(db, args)
+
+        if getattr(args, "json", False):
+            print(json.dumps(entry, ensure_ascii=False, indent=2))
+        else:
+            print(f"[OK] External DNS updated: id={entry['dns_id']} name={entry['name']}")
+    return 0
+
+
+def cmd_ext_dns_delete(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    with MeshDB(db_path) as db:
+        deleted = db.delete_external_dns(args.dns_id)
+        if not deleted:
+            print(f"[ERR] External DNS not found: {args.dns_id}", file=sys.stderr)
+            return 1
+        if not args.no_sync:
+            _push_to_peers_best_effort(db, args)
+        if getattr(args, "json", False):
+            print(json.dumps({"dns_id": args.dns_id, "deleted": True}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[OK] External DNS deleted: id={args.dns_id}")
+    return 0
+
+
+def cmd_dns_set_auto(args: argparse.Namespace) -> int:
+    db_path = _resolve_db_path(args)
+    allow = bool(int(args.allow))
+    with MeshDB(db_path) as db:
+        row = db.set_dns_allow_auto(allow)
+        if not args.no_sync:
+            _push_to_peers_best_effort(db, args)
+        if getattr(args, "json", False):
+            print(json.dumps({"dns_allow_auto": allow, "setting": row}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[OK] Client 'Auto' DNS option set to: {'enabled' if allow else 'disabled'}")
     return 0
 
 
@@ -885,6 +1118,11 @@ def _add_init_node_args(p_init: argparse.ArgumentParser) -> None:
     p_init.add_argument("--ip-spki-pin", default="", help="22-char base64url SPKI pin for bare-IP port 8445")
     p_init.add_argument("--custom-dot-port", type=int, default=0, help="Custom DoT/DoQ port")
     p_init.add_argument("--dns-capable", type=int, choices=(0, 1), default=None)
+    p_init.add_argument("--country-locked", type=int, choices=(0, 1), default=None)
+    p_init.add_argument("--dns-hidden", type=int, choices=(0, 1), default=None)
+    p_init.add_argument("--is-cdn", type=int, choices=(0, 1), default=None)
+    p_init.add_argument("--sort-order", type=int, default=None)
+    p_init.add_argument("--description", default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1020,6 +1258,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_nlist = sub.add_parser("node-list", parents=[common], help="List mesh nodes")
     p_nlist.add_argument("--all", action="store_true", help="Include deleted nodes")
 
+    # node-configure
+    p_ncfg = sub.add_parser(
+        "node-configure",
+        parents=[common],
+        help="Configure node country (with GeoIP lock), role, DNS visibility, CDN flag, and sort order",
+    )
+    p_ncfg.add_argument("--node", default="local", help="Node ID, node name, or 'local'")
+    p_ncfg.add_argument("--name", default=None)
+    p_ncfg.add_argument("--country", default=None, help="2-letter ISO country code (e.g. US, DE, NL)")
+    p_ncfg.add_argument("--lock-country", type=int, choices=(0, 1), default=None)
+    p_ncfg.add_argument("--role", choices=("ru_relay", "exit"), default=None)
+    p_ncfg.add_argument("--dns-hidden", type=int, choices=(0, 1), default=None)
+    p_ncfg.add_argument("--is-cdn", type=int, choices=(0, 1), default=None)
+    p_ncfg.add_argument("--sort-order", type=int, default=None)
+    p_ncfg.add_argument("--description", default=None)
+    p_ncfg.add_argument("--no-sync", action="store_true")
+
+    # ext-dns-list
+    p_edlist = sub.add_parser("ext-dns-list", parents=[common], help="List external/third-party DNS servers")
+    p_edlist.add_argument("--all", action="store_true", help="Include deleted entries")
+
+    # ext-dns-add
+    p_edadd = sub.add_parser("ext-dns-add", parents=[common], help="Add an external DNS server (DoH/DoT/IP)")
+    p_edadd.add_argument("--dns-id", default="")
+    p_edadd.add_argument("--name", default="")
+    p_edadd.add_argument("--doh-url", "--doh", dest="doh_url", required=True)
+    p_edadd.add_argument("--description", default="")
+    p_edadd.add_argument("--country", default="")
+    p_edadd.add_argument("--dot-url", "--dot", dest="dot_url", default="")
+    p_edadd.add_argument("--ip", default="")
+    p_edadd.add_argument("--ipv6", default="")
+    p_edadd.add_argument("--is-cdn", type=int, choices=(0, 1), default=0)
+    p_edadd.add_argument("--enabled", type=int, choices=(0, 1), default=1)
+    p_edadd.add_argument("--sort-order", type=int, default=100)
+    p_edadd.add_argument("--no-sync", action="store_true")
+
+    # ext-dns-update
+    p_edupd = sub.add_parser("ext-dns-update", parents=[common], help="Update an existing external DNS entry")
+    p_edupd.add_argument("--dns-id", "--id", dest="dns_id", required=True)
+    p_edupd.add_argument("--name", default=None)
+    p_edupd.add_argument("--doh-url", "--doh", dest="doh_url", default=None)
+    p_edupd.add_argument("--description", default=None)
+    p_edupd.add_argument("--country", default=None)
+    p_edupd.add_argument("--dot-url", "--dot", dest="dot_url", default=None)
+    p_edupd.add_argument("--ip", default=None)
+    p_edupd.add_argument("--ipv6", default=None)
+    p_edupd.add_argument("--is-cdn", type=int, choices=(0, 1), default=None)
+    p_edupd.add_argument("--enabled", type=int, choices=(0, 1), default=None)
+    p_edupd.add_argument("--sort-order", type=int, default=None)
+    p_edupd.add_argument("--no-sync", action="store_true")
+
+    # ext-dns-delete
+    p_eddel = sub.add_parser("ext-dns-delete", parents=[common], help="Tombstone an external DNS entry")
+    p_eddel.add_argument("--dns-id", "--id", dest="dns_id", required=True)
+    p_eddel.add_argument("--no-sync", action="store_true")
+
+    # dns-set-auto
+    p_dauto = sub.add_parser(
+        "dns-set-auto",
+        parents=[common],
+        help="Enable/disable optional 'Auto' pseudo-DNS option in client apps",
+    )
+    p_dauto.add_argument("--allow", type=int, choices=(0, 1), required=True)
+    p_dauto.add_argument("--no-sync", action="store_true")
+
     # sync-now
     p_sync = sub.add_parser("sync-now", parents=[common], help="Trigger immediate P2P sync")
     p_sync.add_argument("--node-id", default="")
@@ -1042,6 +1345,18 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_invite_parse(args)
     if cmd == "node-set-role":
         return cmd_node_set_role(args)
+    if cmd == "node-configure":
+        return cmd_node_configure(args)
+    if cmd == "ext-dns-list":
+        return cmd_ext_dns_list(args)
+    if cmd == "ext-dns-add":
+        return cmd_ext_dns_add(args)
+    if cmd == "ext-dns-update":
+        return cmd_ext_dns_update(args)
+    if cmd == "ext-dns-delete":
+        return cmd_ext_dns_delete(args)
+    if cmd == "dns-set-auto":
+        return cmd_dns_set_auto(args)
     if cmd == "cascade-target":
         return cmd_cascade_target(args)
     if cmd == "cluster-update":

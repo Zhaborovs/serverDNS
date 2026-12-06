@@ -181,7 +181,7 @@ _mesh_install_systemd() {
     fi
 }
 
-# Формирует дополнительные флаги возможностей ноды (--ip-spki-pin, --custom-dot-port) с проверкой поддержки в CLI
+# Формирует дополнительные флаги возможностей ноды (--ip-spki-pin, --custom-dot-port, --country-locked, --dns-hidden) с проверкой поддержки в CLI
 _mesh_build_node_extra_args() {
     local py_bin="$1"
     _MESH_EXTRA_ARGS=()
@@ -189,10 +189,16 @@ _mesh_build_node_extra_args() {
     help_txt="$(python3 "$py_bin" init-node --help 2>&1 || true)"
 
     if [[ -n "${IP_AUTH_SPKI_PIN:-}" ]] && grep -q -- '--ip-spki-pin' <<< "$help_txt"; then
-        _MESH_EXTRA_ARGS+=(--ip-spki-pin "${IP_AUTH_SPKI_PIN}")
+        _MESH_EXTRA_ARGS+=("--ip-spki-pin=${IP_AUTH_SPKI_PIN}")
     fi
     if [[ -n "${AGH_CUSTOM_DOT_PORT:-}" && "${AGH_CUSTOM_DOT_PORT}" =~ ^[0-9]+$ ]] && grep -q -- '--custom-dot-port' <<< "$help_txt"; then
         _MESH_EXTRA_ARGS+=(--custom-dot-port "${AGH_CUSTOM_DOT_PORT}")
+    fi
+    if [[ "${SERVER_COUNTRY_LOCKED:-0}" == "1" ]] && grep -q -- '--country-locked' <<< "$help_txt"; then
+        _MESH_EXTRA_ARGS+=(--country-locked 1)
+    fi
+    if [[ "${DNS_NODE_HIDDEN:-}" =~ ^[01]$ ]] && grep -q -- '--dns-hidden' <<< "$help_txt"; then
+        _MESH_EXTRA_ARGS+=(--dns-hidden "${DNS_NODE_HIDDEN}")
     fi
 }
 
@@ -234,7 +240,14 @@ mod_mesh_ensure_standalone_ready() {
     fi
 
     local role_arg="${MESH_ROLE:-}"
-    if [[ -z "$role_arg" ]]; then
+    if [[ "${SERVER_COUNTRY_LOCKED:-0}" == "1" && -n "$role_arg" ]]; then
+        # Уважаем жёстко зафиксированную админом роль и локацию
+        :
+    elif [[ "${MESH_ENABLED:-0}" != "1" ]]; then
+        # На одиночном сервере без объединения в кластер роль по умолчанию exit (исключает ложный ru_relay
+        # на зарубежных VPS российских хостеров, чьи RIPE-подсети числятся в базе GeoIP как RU)
+        role_arg="${role_arg:-exit}"
+    elif [[ -z "$role_arg" ]]; then
         if [[ "${SERVER_COUNTRY:-}" == "RU" ]]; then
             role_arg="ru_relay"
         elif [[ -n "${SERVER_COUNTRY:-}" ]]; then
@@ -982,6 +995,172 @@ mod_mesh_set_node_role() {
     [[ -z "$target_node" ]] && return 0
     read -rp "Новая роль (exit / ru_relay): " target_role
     python3 "$py_bin" node-set-role --state-dir "${STATE_DIR}" --node "$target_node" --role "$target_role"
+    state_load_silent
+}
+
+# 10. Управление локацией, ролью этого сервера и общим списком DNS (синхронно с Веб-админкой)
+mod_mesh_dns_and_location_menu() {
+    state_ensure_runtime_defaults
+    _mesh_require_cli || return 1
+    if [[ ! -f "${STATE_DIR}/mesh.db" ]]; then
+        mod_mesh_ensure_standalone_ready >/dev/null 2>&1 || true
+    fi
+    local py_bin
+    py_bin="$(_mesh_py_bin)"
+
+    while true; do
+        state_load_silent
+        local cur_vis="показывается"
+        [[ "${DNS_NODE_HIDDEN:-0}" == "1" ]] && cur_vis="СКРЫТ"
+        local cur_lock="авто GeoIP"
+        [[ "${SERVER_COUNTRY_LOCKED:-0}" == "1" ]] && cur_lock="ЗАФИКСИРОВАНА вручную"
+
+        echo ""
+        echo -e "${CYAN}====================================================================${NC}"
+        echo -e "${BOLD}   Локация, роль этого сервера и список DNS (SSH <-> Веб-админка)${NC}"
+        echo -e "${CYAN}====================================================================${NC}"
+        echo -e " Имя ноды       : ${GREEN}${MESH_NODE_NAME:-node-1}${NC}"
+        echo -e " Страна / Флаг  : ${GREEN}${SERVER_COUNTRY:-не задана}${NC} (${YELLOW}${cur_lock}${NC})"
+        echo -e " Роль сервера   : ${GREEN}${MESH_ROLE:-exit}${NC} (exit = зарубежный сервер, ru_relay = релей РФ)"
+        echo -e " Свой Smart DNS : ${GREEN}${cur_vis}${NC} (${DNS_DOMAIN:-${BASE_DOMAIN:-?}})"
+        echo "--------------------------------------------------------------------"
+        echo " 1) Задать страну сервера (US/DE/NL/FI...) и включить замок SERVER_COUNTRY_LOCKED=1"
+        echo " 2) Сменить роль ЭТОГО сервера (exit <-> ru_relay) и имя в списке"
+        echo " 3) Настроить собственный DNS этого сервера (скрыть/показать, описание, CDN, порядок)"
+        echo " 4) Показать полный список DNS (собственные серверы + сторонние DoH)"
+        echo " 5) Добавить сторонний DNS-сервер (DoH URL, описание, страна, флаг CDN)"
+        echo " 6) Изменить сторонний DNS-сервер (порядок, описание, CDN, вкл/выкл)"
+        echo " 7) Удалить сторонний DNS-сервер из списка"
+        echo " 8) Переключить показ пункта «⚡ Автоматический выбор» у клиентов"
+        echo " 0) Назад"
+        local dl_choice
+        read -rp "Выберите действие [0-8]: " dl_choice
+
+        case "$dl_choice" in
+            1)
+                local in_cc
+                echo "Примеры ISO-кодов: US, NL, DE, FI, FR, GB, SE, KZ, TR, RU"
+                read -rp "Введите фактический 2-буквенный код страны этого VPS [${SERVER_COUNTRY:-DE}]: " in_cc
+                in_cc="$(echo "${in_cc:-${SERVER_COUNTRY:-DE}}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+                if [[ ! "$in_cc" =~ ^[A-Z]{2}$ ]]; then
+                    log_warn "Некорректный код страны (ожидаются 2 латинские буквы, например DE или NL)."
+                    continue
+                fi
+                state_set "SERVER_COUNTRY" "$in_cc"
+                state_set "SERVER_COUNTRY_LOCKED" "1"
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" node-configure \
+                    --state-dir "${STATE_DIR}" \
+                    --node local \
+                    --country "$in_cc" \
+                    --lock-country 1 || log_warn "Не удалось обновить узел в mesh.db."
+                if declare -f mod_xray_update_subscription >/dev/null 2>&1; then
+                    mod_xray_update_subscription || true
+                fi
+                log_ok "Страна '${in_cc}' жёстко зафиксирована (SERVER_COUNTRY_LOCKED=1)."
+                ;;
+            2)
+                local in_role in_nname
+                read -rp "Роль этого сервера [exit / ru_relay, текущая: ${MESH_ROLE:-exit}]: " in_role
+                in_role="${in_role:-${MESH_ROLE:-exit}}"
+                if [[ "$in_role" != "exit" && "$in_role" != "ru_relay" ]]; then
+                    log_warn "Роль должна быть 'exit' или 'ru_relay'."
+                    continue
+                fi
+                read -rp "Отображаемое имя сервера [${MESH_NODE_NAME:-node-1}]: " in_nname
+                in_nname="${in_nname:-${MESH_NODE_NAME:-node-1}}"
+                state_set "MESH_ROLE" "$in_role"
+                state_set "MESH_NODE_NAME" "$in_nname"
+                state_set "SERVER_COUNTRY_LOCKED" "1"
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" node-configure \
+                    --state-dir "${STATE_DIR}" \
+                    --node local \
+                    --name "$in_nname" \
+                    --role "$in_role" \
+                    --lock-country 1 || log_warn "Не удалось обновить роль в mesh.db."
+                ;;
+            3)
+                local in_vis in_cdn in_ord in_desc hid_val="0" cdn_val="0"
+                read -rp "Показывать собственный DNS этого сервера в приложении? [Y/n]: " in_vis
+                [[ "${in_vis,,}" == "n" ]] && hid_val="1"
+                read -rp "Пометить этот DNS как работающий через CDN (скрыт за галочкой)? [y/N]: " in_cdn
+                [[ "${in_cdn,,}" == "y" ]] && cdn_val="1"
+                read -rp "Порядок сортировки (меньше = выше в списке) [10]: " in_ord
+                in_ord="${in_ord:-10}"
+                read -rp "Короткое описание для пользователей (Enter = без описания): " in_desc
+                state_set "DNS_NODE_HIDDEN" "$hid_val"
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" node-configure \
+                    --state-dir "${STATE_DIR}" \
+                    --node local \
+                    --dns-hidden "$hid_val" \
+                    --is-cdn "$cdn_val" \
+                    --sort-order "$in_ord" \
+                    --description "$in_desc" || log_warn "Не удалось обновить настройки DNS ноды."
+                ;;
+            4)
+                echo ""
+                echo -e "${BOLD}--- Собственные ноды Combain ---${NC}"
+                python3 "$py_bin" node-list --state-dir "${STATE_DIR}" || true
+                echo ""
+                echo -e "${BOLD}--- Сторонние DNS-серверы ---${NC}"
+                python3 "$py_bin" ext-dns-list --state-dir "${STATE_DIR}" || true
+                ;;
+            5)
+                local e_name e_doh e_desc e_cc e_dot e_ip e_cdn e_ord cdn_flag="0"
+                read -rp "Ссылка DoH (обязательно, напр. https://dns.comss.one/dns-query): " e_doh
+                [[ -z "$e_doh" ]] && { log_warn "DoH URL не может быть пустым."; continue; }
+                read -rp "Название в списке (напр. Comss.one DNS): " e_name
+                read -rp "Описание (напр. ИИ и зарубежные сайты): " e_desc
+                read -rp "Код страны 2 буквы (опционально, напр. NL или DE): " e_cc
+                read -rp "Адрес DoT для Android (опционально, напр. tls://dns.comss.one): " e_dot
+                read -rp "IPv4 сервера (опционально, можно оставить пустым): " e_ip
+                read -rp "Скрыть за галочкой «Резервные DNS через CDN»? [y/N]: " e_cdn
+                [[ "${e_cdn,,}" == "y" ]] && cdn_flag="1"
+                read -rp "Порядок сортировки [100]: " e_ord
+                e_ord="${e_ord:-100}"
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" ext-dns-add \
+                    --state-dir "${STATE_DIR}" \
+                    --name "$e_name" \
+                    --doh-url "$e_doh" \
+                    --description "$e_desc" \
+                    --country "$e_cc" \
+                    --dot-url "$e_dot" \
+                    --ip "$e_ip" \
+                    --is-cdn "$cdn_flag" \
+                    --sort-order "$e_ord" || log_warn "Ошибка добавления стороннего DNS."
+                ;;
+            6)
+                python3 "$py_bin" ext-dns-list --state-dir "${STATE_DIR}" || true
+                local u_id u_ord u_en u_cdn u_desc upd_args=()
+                read -rp "Введите id стороннего DNS для изменения: " u_id
+                [[ -z "$u_id" ]] && continue
+                upd_args=(ext-dns-update --state-dir "${STATE_DIR}" --dns-id "$u_id")
+                read -rp "Новый порядок сортировки (Enter = не менять): " u_ord
+                [[ -n "$u_ord" ]] && upd_args+=(--sort-order "$u_ord")
+                read -rp "Новое описание (Enter = не менять): " u_desc
+                [[ -n "$u_desc" ]] && upd_args+=(--description "$u_desc")
+                read -rp "Скрыть за галочкой CDN? [1=да / 0=нет / Enter=не менять]: " u_cdn
+                [[ "$u_cdn" == "0" || "$u_cdn" == "1" ]] && upd_args+=(--is-cdn "$u_cdn")
+                read -rp "Статус активности [1=вкл / 0=выкл / Enter=не менять]: " u_en
+                [[ "$u_en" == "0" || "$u_en" == "1" ]] && upd_args+=(--enabled "$u_en")
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" "${upd_args[@]}" || log_warn "Не удалось обновить запись DNS."
+                ;;
+            7)
+                python3 "$py_bin" ext-dns-list --state-dir "${STATE_DIR}" || true
+                local d_id
+                read -rp "Введите id стороннего DNS для удаления: " d_id
+                [[ -z "$d_id" ]] && continue
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" ext-dns-delete --state-dir "${STATE_DIR}" --dns-id "$d_id" || log_warn "Не удалось удалить запись DNS."
+                ;;
+            8)
+                local a_ans a_val="0"
+                read -rp "Показывать в приложении опциональный пункт «⚡ Автоматический выбор»? [y/N]: " a_ans
+                [[ "${a_ans,,}" == "y" ]] && a_val="1"
+                MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-set-auto --state-dir "${STATE_DIR}" --allow "$a_val" || log_warn "Не удалось сохранить настройку."
+                ;;
+            0) return 0 ;;
+            *) log_warn "Неверный выбор." ;;
+        esac
+    done
 }
 
 # Главное меню модуля 10 (вызывается из combain.sh пункт 9 и `combain mesh`)
@@ -1007,8 +1186,9 @@ mod_mesh_menu() {
         echo " 7) Принудительная синхронизация кластера сейчас (sync-now)"
         echo " 8) Ручное подключение пира (Join Peer) / карточка ноды"
         echo " 9) Настройка каскада RU-Relay -> Exit поверх wg-mesh0"
+        echo " 10) Локация, роль этого сервера и управление списком DNS"
         echo " 0) Назад"
-        read -rp "Выберите действие [0-9]: " mesh_choice
+        read -rp "Выберите действие [0-10]: " mesh_choice
 
         case "$mesh_choice" in
             1) run_menu_safe mod_mesh_init_node ;;
@@ -1035,6 +1215,7 @@ mod_mesh_menu() {
                 fi
                 ;;
             9) run_menu_safe mod_mesh_ru_relay_guide ;;
+            10) mod_mesh_dns_and_location_menu ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;
         esac

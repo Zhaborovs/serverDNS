@@ -127,7 +127,7 @@ mod_xray_update_subscription() {
         [[ -n "$cur_ipv6" ]] && state_set "SERVER_IPV6" "$cur_ipv6"
     fi
     local cur_cc="${SERVER_COUNTRY:-}"
-    if [[ -z "$cur_cc" ]] && declare -f detect_server_country >/dev/null 2>&1; then
+    if [[ "${SERVER_COUNTRY_LOCKED:-0}" != "1" && -z "$cur_cc" ]] && declare -f detect_server_country >/dev/null 2>&1; then
         cur_cc="$(detect_server_country || true)"
         [[ -n "$cur_cc" ]] && state_set "SERVER_COUNTRY" "$cur_cc"
     fi

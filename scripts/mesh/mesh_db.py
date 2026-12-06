@@ -23,6 +23,7 @@ import ssl
 import threading
 import time
 from typing import Any
+import urllib.parse
 import uuid
 
 
@@ -59,6 +60,7 @@ NODE_COLUMNS = (
     "public_ip",
     "public_ipv6",
     "country_code",
+    "country_locked",
     "mesh_ip",
     "base_domain",
     "dns_domain",
@@ -71,8 +73,35 @@ NODE_COLUMNS = (
     "ip_spki_pin",
     "custom_dot_port",
     "dns_capable",
+    "dns_hidden",
+    "dns_sort_order",
+    "dns_description",
+    "is_cdn",
     "status",
     "last_seen",
+    "updated_at",
+    "deleted",
+)
+
+EXTERNAL_DNS_COLUMNS = (
+    "dns_id",
+    "name",
+    "description",
+    "country_code",
+    "doh_url",
+    "dot_url",
+    "ip",
+    "ipv6",
+    "is_cdn",
+    "enabled",
+    "sort_order",
+    "updated_at",
+    "deleted",
+)
+
+CLUSTER_SETTING_COLUMNS = (
+    "key",
+    "value",
     "updated_at",
     "deleted",
 )
@@ -352,12 +381,105 @@ def sanitize_note(raw: str | None, max_len: int = 200) -> str:
 
 def sanitize_ip_str(raw: str | None) -> str:
     s = (raw or "").strip()
+    if s.startswith("[") and s.endswith("]") and len(s) > 2:
+        s = s[1:-1].strip()
     if not s:
         return ""
     try:
         return ipaddress.ip_address(s).compressed
     except ValueError:
         return ""
+
+
+def sanitize_country_code(raw: str | None) -> str:
+    cc = (raw or "").strip().upper()
+    if not cc:
+        return ""
+    if len(cc) != 2 or not cc.isascii() or not cc.isalpha():
+        raise ValueError(f"Invalid ISO-2 country code: {raw!r} (expected 2 ASCII letters, e.g. DE, NL, US)")
+    return cc
+
+
+def normalize_doh_url_input(raw_url: str | None) -> str:
+    """
+    Normalize a DoH endpoint URL (`https://host[:port]/path`) while preserving custom profile paths (`/p2`, `/abc123`).
+    Bare hostnames (`dns.comss.one`) or root URLs (`https://dns.comss.one/`) default to `/dns-query`.
+    """
+    raw = (raw_url or "").strip()
+    if not raw or len(raw) > 512:
+        raise ValueError("DoH URL must be non-empty and <= 512 characters")
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https":
+        raise ValueError(f"Unsupported DoH scheme {scheme!r}: expected 'https://'")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise ValueError("DoH URL must not contain credentials or fragments")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("DoH URL is missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in DoH URL") from exc
+
+    path = parsed.path or ""
+    query = parsed.query or ""
+    if path in ("", "/") and not query:
+        path = "/dns-query"
+
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{host_fmt}:{port}" if port and port != 443 else host_fmt
+    return urllib.parse.urlunsplit(("https", netloc, path, query, ""))
+
+
+def normalize_dot_url_input(raw_dot: str | None) -> str:
+    """Normalize an optional DoT endpoint (`tls://host[:port]`) or bare hostname."""
+    raw = (raw_dot or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > 256:
+        raise ValueError("DoT URL is too long")
+    if "://" not in raw:
+        raw = f"tls://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    if (parsed.scheme or "").lower() != "tls":
+        raise ValueError("DoT endpoint must start with 'tls://' or be a hostname")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("DoT endpoint is missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in DoT endpoint") from exc
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{host_fmt}:{port}" if port and port != 853 else host_fmt
+    return f"tls://{netloc}"
+
+
+def extract_dot_hostname_for_entry(doh_url: str, dot_url: str = "") -> str:
+    """
+    Return clean Android Private DNS (DoT) hostname when available:
+    1) Explicit `dot_url` hostname (unless it is a raw IP literal), OR
+    2) `doh_url` hostname ONLY when path is standard (`''`, `'/'`, `'/dns-query'`) without query string.
+    """
+    if dot_url:
+        p_dot = urllib.parse.urlsplit(dot_url if "://" in dot_url else f"tls://{dot_url}")
+        h_dot = (p_dot.hostname or "").strip().lower()
+        if h_dot and not sanitize_ip_str(h_dot):
+            return h_dot
+    if doh_url:
+        p_doh = urllib.parse.urlsplit(doh_url)
+        h_doh = (p_doh.hostname or "").strip().lower()
+        if (
+            h_doh
+            and not sanitize_ip_str(h_doh)
+            and (p_doh.path or "") in ("", "/", "/dns-query")
+            and not p_doh.query
+        ):
+            return h_doh
+    return ""
 
 
 def infer_device_name_from_ua(user_agent: str | None) -> str:
@@ -449,9 +571,14 @@ class MeshDB:
                 ("wg_port", "INTEGER NOT NULL DEFAULT 51829"),
                 ("public_ipv6", "TEXT NOT NULL DEFAULT ''"),
                 ("country_code", "TEXT NOT NULL DEFAULT ''"),
+                ("country_locked", "INTEGER NOT NULL DEFAULT 0"),
                 ("ip_spki_pin", "TEXT NOT NULL DEFAULT ''"),
                 ("custom_dot_port", "INTEGER NOT NULL DEFAULT 0"),
                 ("dns_capable", "INTEGER NOT NULL DEFAULT 1"),
+                ("dns_hidden", "INTEGER NOT NULL DEFAULT 0"),
+                ("dns_sort_order", "INTEGER NOT NULL DEFAULT 100"),
+                ("dns_description", "TEXT NOT NULL DEFAULT ''"),
+                ("is_cdn", "INTEGER NOT NULL DEFAULT 0"),
             )
             for col, col_def in node_migrations:
                 if col not in node_cols:
@@ -530,6 +657,7 @@ class MeshDB:
         public_ip: str = "",
         public_ipv6: str = "",
         country_code: str = "",
+        country_locked: int | bool | None = None,
         mesh_ip: str = "",
         base_domain: str = "",
         dns_domain: str = "",
@@ -542,6 +670,10 @@ class MeshDB:
         ip_spki_pin: str = "",
         custom_dot_port: int = 0,
         dns_capable: int | bool | None = None,
+        dns_hidden: int | bool | None = None,
+        dns_sort_order: int | None = None,
+        dns_description: str | None = None,
+        is_cdn: int | bool | None = None,
         status: str = "online",
         last_seen: int | None = None,
         updated_at: int | None = None,
@@ -550,33 +682,79 @@ class MeshDB:
         if role not in ("ru_relay", "exit"):
             raise ValueError(f"Invalid node role: {role!r} (expected 'ru_relay' or 'exit')")
         nid = (node_id or "").strip() or str(uuid.uuid4())
+        clean_cc = str(country_code or "").strip().upper()
         with self._lock:
             existing = self._conn.execute(
-                "SELECT updated_at, last_seen, dns_capable FROM nodes WHERE node_id = ?", (nid,)
+                "SELECT * FROM nodes WHERE node_id = ?", (nid,)
             ).fetchone()
             prev_ts = int(existing["updated_at"]) if existing else 0
             ts = int(updated_at) if updated_at is not None else self._next_ts(prev_ts)
             seen = int(last_seen) if last_seen is not None else now_ms()
-            if dns_capable is None:
-                eff_dns_cap = 1 if role == "exit" else 0
+
+            was_locked = bool(int(existing["country_locked"])) if existing else False
+            if country_locked is None:
+                eff_locked = 1 if was_locked else 0
             else:
-                eff_dns_cap = 1 if int(dns_capable) else 0
+                eff_locked = 1 if int(country_locked) else 0
+
+            # When country_locked == 1 and caller did not explicitly pass country_locked,
+            # NEVER overwrite admin-locked country_code or role via automated GeoIP / init-node!
+            if was_locked and country_locked is None and existing is not None:
+                eff_role = str(existing["role"])
+                eff_cc = str(existing["country_code"] or "")
+                eff_dns_cap = (
+                    (1 if int(dns_capable) else 0)
+                    if dns_capable is not None
+                    else int(existing["dns_capable"])
+                )
+            else:
+                eff_role = role
+                eff_cc = clean_cc or (str(existing["country_code"] or "") if existing and country_locked is None else clean_cc)
+                if dns_capable is None:
+                    eff_dns_cap = 1 if eff_role == "exit" else 0
+                else:
+                    eff_dns_cap = 1 if int(dns_capable) else 0
+
+            eff_hidden = (
+                (1 if int(dns_hidden) else 0)
+                if dns_hidden is not None
+                else (int(existing["dns_hidden"]) if existing else 0)
+            )
+            eff_sort_order = (
+                int(dns_sort_order)
+                if dns_sort_order is not None
+                else (int(existing["dns_sort_order"]) if existing else 100)
+            )
+            eff_desc = (
+                sanitize_note(dns_description, max_len=160)
+                if dns_description is not None
+                else (str(existing["dns_description"] or "") if existing else "")
+            )
+            eff_is_cdn = (
+                (1 if int(is_cdn) else 0)
+                if is_cdn is not None
+                else (int(existing["is_cdn"]) if existing else 0)
+            )
+            eff_name = name or (str(existing["name"] or "") if existing else "")
 
             with self._conn:
                 self._conn.execute(
                     """
                     INSERT INTO nodes (
-                        node_id, name, role, public_ip, public_ipv6, country_code, mesh_ip, base_domain, dns_domain,
+                        node_id, name, role, public_ip, public_ipv6, country_code, country_locked,
+                        mesh_ip, base_domain, dns_domain,
                         xhttp_path, ws_path, vless_pub_key, awg_port, wg_pubkey, wg_port,
                         ip_spki_pin, custom_dot_port, dns_capable,
+                        dns_hidden, dns_sort_order, dns_description, is_cdn,
                         status, last_seen, updated_at, deleted
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(node_id) DO UPDATE SET
                         name = excluded.name,
                         role = excluded.role,
                         public_ip = excluded.public_ip,
                         public_ipv6 = CASE WHEN excluded.public_ipv6 != '' THEN excluded.public_ipv6 ELSE nodes.public_ipv6 END,
-                        country_code = CASE WHEN excluded.country_code != '' THEN excluded.country_code ELSE nodes.country_code END,
+                        country_code = excluded.country_code,
+                        country_locked = excluded.country_locked,
                         mesh_ip = excluded.mesh_ip,
                         base_domain = excluded.base_domain,
                         dns_domain = excluded.dns_domain,
@@ -589,6 +767,10 @@ class MeshDB:
                         ip_spki_pin = CASE WHEN excluded.ip_spki_pin != '' THEN excluded.ip_spki_pin ELSE nodes.ip_spki_pin END,
                         custom_dot_port = CASE WHEN excluded.custom_dot_port > 0 THEN excluded.custom_dot_port ELSE nodes.custom_dot_port END,
                         dns_capable = excluded.dns_capable,
+                        dns_hidden = excluded.dns_hidden,
+                        dns_sort_order = excluded.dns_sort_order,
+                        dns_description = excluded.dns_description,
+                        is_cdn = excluded.is_cdn,
                         status = excluded.status,
                         last_seen = excluded.last_seen,
                         updated_at = excluded.updated_at,
@@ -596,11 +778,12 @@ class MeshDB:
                     """,
                     (
                         nid,
-                        name,
-                        role,
+                        eff_name,
+                        eff_role,
                         public_ip,
                         str(public_ipv6 or "").strip(),
-                        str(country_code or "").strip().upper(),
+                        eff_cc,
+                        eff_locked,
                         mesh_ip,
                         base_domain,
                         dns_domain,
@@ -613,6 +796,10 @@ class MeshDB:
                         str(ip_spki_pin or "").strip(),
                         int(custom_dot_port or 0),
                         eff_dns_cap,
+                        eff_hidden,
+                        eff_sort_order,
+                        eff_desc,
+                        eff_is_cdn,
                         status,
                         seen,
                         ts,
@@ -624,23 +811,81 @@ class MeshDB:
             return row
 
     def set_node_role(self, node_id_or_name: str, role: str) -> dict[str, Any]:
-        """Change any node's role ('exit' or 'ru_relay') from any cluster member via LWW."""
-        if role not in ("ru_relay", "exit"):
-            raise ValueError(f"Invalid node role: {role!r} (expected 'ru_relay' or 'exit')")
+        """Change any node's role ('exit' or 'ru_relay') from any cluster member via LWW and lock it."""
+        return self.configure_node(node_id_or_name, role=role, country_locked=True)
+
+    def configure_node(
+        self,
+        node_id_or_name: str,
+        *,
+        name: str | None = None,
+        country_code: str | None = None,
+        country_locked: int | bool | None = None,
+        role: str | None = None,
+        dns_capable: int | bool | None = None,
+        dns_hidden: int | bool | None = None,
+        is_cdn: int | bool | None = None,
+        dns_sort_order: int | None = None,
+        dns_description: str | None = None,
+    ) -> dict[str, Any]:
+        """Update DNS/location/role attributes on any cluster node with LWW timestamp bump."""
         target = (node_id_or_name or "").strip()
         with self._lock:
+            if target in ("", "local"):
+                target = self.get_meta("local_node_id", "")
             row = self._conn.execute(
                 "SELECT * FROM nodes WHERE deleted = 0 AND (node_id = ? OR name = ?) LIMIT 1",
                 (target, target),
             ).fetchone()
             if not row:
-                raise KeyError(f"Node not found: {target}")
+                raise KeyError(f"Node not found: {node_id_or_name}")
+
+            fields: dict[str, Any] = {}
+            if name is not None:
+                clean_name = sanitize_note(name, max_len=64)
+                if clean_name:
+                    fields["name"] = clean_name
+
+            if country_code is not None:
+                clean_cc = sanitize_country_code(country_code)
+                fields["country_code"] = clean_cc
+                if country_locked is None and clean_cc:
+                    fields["country_locked"] = 1
+
+            if role is not None:
+                if role not in ("ru_relay", "exit"):
+                    raise ValueError(f"Invalid node role: {role!r} (expected 'ru_relay' or 'exit')")
+                fields["role"] = role
+                if dns_capable is None:
+                    fields["dns_capable"] = 1 if role == "exit" else 0
+                if country_locked is None:
+                    fields["country_locked"] = 1
+
+            if country_locked is not None:
+                fields["country_locked"] = 1 if int(country_locked) else 0
+
+            if dns_capable is not None:
+                fields["dns_capable"] = 1 if int(dns_capable) else 0
+
+            if dns_hidden is not None:
+                fields["dns_hidden"] = 1 if int(dns_hidden) else 0
+
+            if is_cdn is not None:
+                fields["is_cdn"] = 1 if int(is_cdn) else 0
+
+            if dns_sort_order is not None:
+                fields["dns_sort_order"] = max(-9999, min(99999, int(dns_sort_order)))
+
+            if dns_description is not None:
+                fields["dns_description"] = sanitize_note(dns_description, max_len=160)
+
             ts = self._next_ts(int(row["updated_at"]))
-            dns_cap = 1 if role == "exit" else 0
+            fields["updated_at"] = ts
+            set_clause = ", ".join(f"{k} = ?" for k in fields)
             with self._conn:
                 self._conn.execute(
-                    "UPDATE nodes SET role = ?, dns_capable = ?, updated_at = ? WHERE node_id = ?",
-                    (role, dns_cap, ts, row["node_id"]),
+                    f"UPDATE nodes SET {set_clause} WHERE node_id = ?",
+                    (*fields.values(), row["node_id"]),
                 )
             updated = self.get_node(str(row["node_id"]))
             assert updated is not None
@@ -1162,6 +1407,232 @@ class MeshDB:
             return len(rows)
 
     # ------------------------------------------------------------------
+    # External DNS & Replicated Cluster Settings CRUD
+    # ------------------------------------------------------------------
+
+    def upsert_external_dns(
+        self,
+        *,
+        dns_id: str | None = None,
+        name: str,
+        doh_url: str,
+        description: str = "",
+        country_code: str = "",
+        dot_url: str = "",
+        ip: str = "",
+        ipv6: str = "",
+        is_cdn: int | bool = 0,
+        enabled: int | bool = 1,
+        sort_order: int = 100,
+        updated_at: int | None = None,
+        deleted: int = 0,
+    ) -> dict[str, Any]:
+        did = (dns_id or "").strip() or str(uuid.uuid4())
+        clean_doh = normalize_doh_url_input(doh_url)
+        clean_dot = normalize_dot_url_input(dot_url)
+        clean_cc = sanitize_country_code(country_code)
+        clean_name = sanitize_note(name, max_len=64)
+        if not clean_name:
+            clean_name = urllib.parse.urlsplit(clean_doh).hostname or did
+        clean_desc = sanitize_note(description, max_len=160)
+        clean_ip = sanitize_ip_str(ip)
+        clean_ipv6 = sanitize_ip_str(ipv6)
+        if clean_ip and ":" in clean_ip:
+            raise ValueError(f"Expected IPv4 address in ip field, got: {ip!r}")
+        if clean_ipv6 and ":" not in clean_ipv6:
+            raise ValueError(f"Expected IPv6 address in ipv6 field, got: {ipv6!r}")
+        if ip.strip() and not clean_ip:
+            raise ValueError(f"Invalid IPv4 address: {ip!r}")
+        if ipv6.strip() and not clean_ipv6:
+            raise ValueError(f"Invalid IPv6 address: {ipv6!r}")
+
+        order_val = max(-9999, min(99999, int(sort_order)))
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT updated_at FROM external_dns WHERE dns_id = ?", (did,)
+            ).fetchone()
+            prev_ts = int(existing["updated_at"]) if existing else 0
+            ts = int(updated_at) if updated_at is not None else self._next_ts(prev_ts)
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO external_dns (
+                        dns_id, name, description, country_code, doh_url, dot_url,
+                        ip, ipv6, is_cdn, enabled, sort_order, updated_at, deleted
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(dns_id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        country_code = excluded.country_code,
+                        doh_url = excluded.doh_url,
+                        dot_url = excluded.dot_url,
+                        ip = excluded.ip,
+                        ipv6 = excluded.ipv6,
+                        is_cdn = excluded.is_cdn,
+                        enabled = excluded.enabled,
+                        sort_order = excluded.sort_order,
+                        updated_at = excluded.updated_at,
+                        deleted = excluded.deleted
+                    """,
+                    (
+                        did,
+                        clean_name,
+                        clean_desc,
+                        clean_cc,
+                        clean_doh,
+                        clean_dot,
+                        clean_ip,
+                        clean_ipv6,
+                        1 if int(is_cdn) else 0,
+                        1 if int(enabled) else 0,
+                        order_val,
+                        ts,
+                        1 if int(deleted) else 0,
+                    ),
+                )
+            row = self.get_external_dns(did)
+            assert row is not None
+            return row
+
+    def update_external_dns(
+        self,
+        dns_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        country_code: str | None = None,
+        doh_url: str | None = None,
+        dot_url: str | None = None,
+        ip: str | None = None,
+        ipv6: str | None = None,
+        is_cdn: int | bool | None = None,
+        enabled: int | bool | None = None,
+        sort_order: int | None = None,
+    ) -> dict[str, Any] | None:
+        did = (dns_id or "").strip()
+        if not did:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM external_dns WHERE dns_id = ? AND deleted = 0", (did,)
+            ).fetchone()
+            if not row:
+                return None
+            return self.upsert_external_dns(
+                dns_id=did,
+                name=name if name is not None else str(row["name"]),
+                description=description if description is not None else str(row["description"]),
+                country_code=country_code if country_code is not None else str(row["country_code"]),
+                doh_url=doh_url if doh_url is not None else str(row["doh_url"]),
+                dot_url=dot_url if dot_url is not None else str(row["dot_url"]),
+                ip=ip if ip is not None else str(row["ip"]),
+                ipv6=ipv6 if ipv6 is not None else str(row["ipv6"]),
+                is_cdn=is_cdn if is_cdn is not None else int(row["is_cdn"]),
+                enabled=enabled if enabled is not None else int(row["enabled"]),
+                sort_order=sort_order if sort_order is not None else int(row["sort_order"]),
+            )
+
+    def delete_external_dns(self, dns_id: str) -> bool:
+        did = (dns_id or "").strip()
+        if not did:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT updated_at FROM external_dns WHERE dns_id = ? AND deleted = 0", (did,)
+            ).fetchone()
+            if not row:
+                return False
+            ts = self._next_ts(int(row["updated_at"]))
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE external_dns SET deleted = 1, enabled = 0, updated_at = ? WHERE dns_id = ?",
+                    (ts, did),
+                )
+            return True
+
+    def get_external_dns(self, dns_id: str) -> dict[str, Any] | None:
+        clean = (dns_id or "").strip()
+        if clean.startswith("ext:"):
+            clean = clean[4:]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM external_dns WHERE dns_id = ?", (clean,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_external_dns(
+        self,
+        include_deleted: bool = False,
+        only_enabled: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            where_parts: list[str] = []
+            if not include_deleted:
+                where_parts.append("deleted = 0")
+            if only_enabled:
+                where_parts.append("enabled = 1")
+            where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            rows = self._conn.execute(
+                f"SELECT * FROM external_dns {where_sql} ORDER BY sort_order ASC, name ASC, dns_id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_cluster_setting(self, key: str, default: str = "") -> str:
+        clean_key = (key or "").strip()
+        if not clean_key:
+            return default
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value, deleted FROM cluster_settings WHERE key = ?", (clean_key,)
+            ).fetchone()
+            if not row or int(row["deleted"]) != 0:
+                return default
+            return str(row["value"])
+
+    def set_cluster_setting(
+        self,
+        key: str,
+        value: str,
+        *,
+        updated_at: int | None = None,
+        deleted: int = 0,
+    ) -> dict[str, Any]:
+        clean_key = (key or "").strip()
+        if not clean_key or len(clean_key) > 64:
+            raise ValueError("Invalid cluster setting key")
+        clean_val = sanitize_note(str(value), max_len=512)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT updated_at FROM cluster_settings WHERE key = ?", (clean_key,)
+            ).fetchone()
+            prev_ts = int(existing["updated_at"]) if existing else 0
+            ts = int(updated_at) if updated_at is not None else self._next_ts(prev_ts)
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO cluster_settings (key, value, updated_at, deleted)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at,
+                        deleted = excluded.deleted
+                    """,
+                    (clean_key, clean_val, ts, 1 if int(deleted) else 0),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM cluster_settings WHERE key = ?", (clean_key,)
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_dns_allow_auto(self) -> bool:
+        return self.get_cluster_setting("dns_allow_auto", "0") == "1"
+
+    def set_dns_allow_auto(self, allow: bool) -> dict[str, Any]:
+        return self.set_cluster_setting("dns_allow_auto", "1" if allow else "0")
+
+    # ------------------------------------------------------------------
     # LWW Delta Export & Idempotent Merge
     # ------------------------------------------------------------------
 
@@ -1191,23 +1662,47 @@ class MeshDB:
                     (since,),
                 ).fetchall()
             ]
+            ext_dns = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"SELECT * FROM external_dns WHERE updated_at {op} ? ORDER BY updated_at ASC",
+                    (since,),
+                ).fetchall()
+            ]
+            c_settings = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"SELECT * FROM cluster_settings WHERE updated_at {op} ? ORDER BY updated_at ASC",
+                    (since,),
+                ).fetchall()
+            ]
         return {
             "exported_at": now_ms(),
             "nodes": nodes,
             "users": users,
             "user_devices": devices,
+            "external_dns": ext_dns,
+            "cluster_settings": c_settings,
         }
 
     def merge_delta(self, payload: dict[str, Any]) -> dict[str, int]:
         """
-        Idempotent LWW merge of incoming delta (`nodes`, `users`, `user_devices`).
+        Idempotent LWW merge of incoming delta (`nodes`, `users`, `user_devices`, `external_dns`, `cluster_settings`).
         Higher `updated_at` wins; on exact tie, `deleted=1` (tombstone) wins deterministically.
         """
         nodes_in = payload.get("nodes") or []
         users_in = payload.get("users") or []
         devices_in = payload.get("user_devices") or []
+        ext_dns_in = payload.get("external_dns") or []
+        c_settings_in = payload.get("cluster_settings") or []
 
-        stats = {"nodes_applied": 0, "users_applied": 0, "devices_applied": 0}
+        stats = {
+            "nodes_applied": 0,
+            "users_applied": 0,
+            "devices_applied": 0,
+            "external_dns_applied": 0,
+            "cluster_settings_applied": 0,
+        }
 
         with self._lock:
             with self._conn:
@@ -1220,6 +1715,12 @@ class MeshDB:
                 for item in devices_in:
                     if self._merge_device(item):
                         stats["devices_applied"] += 1
+                for item in ext_dns_in:
+                    if self._merge_external_dns(item):
+                        stats["external_dns_applied"] += 1
+                for item in c_settings_in:
+                    if self._merge_cluster_setting(item):
+                        stats["cluster_settings_applied"] += 1
         return stats
 
     def _should_apply_lww(
@@ -1251,6 +1752,27 @@ class MeshDB:
             if "dns_capable" in item and item["dns_capable"] is not None
             else (1 if role == "exit" else 0)
         )
+        in_cc_locked = (
+            (1 if int(item["country_locked"]) else 0)
+            if "country_locked" in item and item["country_locked"] is not None
+            else 0
+        )
+        in_dns_hidden = (
+            (1 if int(item["dns_hidden"]) else 0)
+            if "dns_hidden" in item and item["dns_hidden"] is not None
+            else 0
+        )
+        in_sort_order = (
+            int(item["dns_sort_order"])
+            if "dns_sort_order" in item and item["dns_sort_order"] is not None
+            else 100
+        )
+        in_dns_desc = sanitize_note(str(item.get("dns_description") or ""), max_len=160)
+        in_is_cdn = (
+            (1 if int(item["is_cdn"]) else 0)
+            if "is_cdn" in item and item["is_cdn"] is not None
+            else 0
+        )
 
         existing = self._conn.execute(
             "SELECT * FROM nodes WHERE node_id = ?", (nid,)
@@ -1260,11 +1782,13 @@ class MeshDB:
             self._conn.execute(
                 """
                 INSERT INTO nodes (
-                    node_id, name, role, public_ip, public_ipv6, country_code, mesh_ip, base_domain, dns_domain,
+                    node_id, name, role, public_ip, public_ipv6, country_code, country_locked,
+                    mesh_ip, base_domain, dns_domain,
                     xhttp_path, ws_path, vless_pub_key, awg_port, wg_pubkey, wg_port,
                     ip_spki_pin, custom_dot_port, dns_capable,
+                    dns_hidden, dns_sort_order, dns_description, is_cdn,
                     status, last_seen, updated_at, deleted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     nid,
@@ -1273,6 +1797,7 @@ class MeshDB:
                     str(item.get("public_ip") or ""),
                     str(item.get("public_ipv6") or "").strip(),
                     str(item.get("country_code") or "").strip().upper(),
+                    in_cc_locked,
                     str(item.get("mesh_ip") or ""),
                     str(item.get("base_domain") or ""),
                     str(item.get("dns_domain") or ""),
@@ -1285,6 +1810,10 @@ class MeshDB:
                     str(item.get("ip_spki_pin") or "").strip(),
                     int(item.get("custom_dot_port") or 0),
                     in_dns_cap,
+                    in_dns_hidden,
+                    in_sort_order,
+                    in_dns_desc,
+                    in_is_cdn,
                     in_status,
                     in_seen or now_ms(),
                     in_ts,
@@ -1304,7 +1833,18 @@ class MeshDB:
         merged_wg_pub = str(item.get("wg_pubkey") or "") or str(existing["wg_pubkey"] or "")
         merged_wg_port = int(item.get("wg_port") or 0) or int(existing["wg_port"] or 51829)
         merged_ipv6 = str(item.get("public_ipv6") or "").strip() or str(existing["public_ipv6"] or "")
-        merged_cc = str(item.get("country_code") or "").strip().upper() or str(existing["country_code"] or "")
+        merged_cc = (
+            str(item.get("country_code") or "").strip().upper()
+            if "country_code" in item
+            else str(existing["country_code"] or "")
+        )
+        if not merged_cc and "country_locked" not in item:
+            merged_cc = str(existing["country_code"] or "")
+        merged_cc_locked = (
+            in_cc_locked
+            if "country_locked" in item and item["country_locked"] is not None
+            else int(existing["country_locked"])
+        )
         merged_spki = str(item.get("ip_spki_pin") or "").strip() or str(existing["ip_spki_pin"] or "")
         merged_dot_port = int(item.get("custom_dot_port") or 0) or int(existing["custom_dot_port"] or 0)
         merged_dns_cap = (
@@ -1312,14 +1852,36 @@ class MeshDB:
             if "dns_capable" in item and item["dns_capable"] is not None
             else int(existing["dns_capable"])
         )
+        merged_dns_hidden = (
+            in_dns_hidden
+            if "dns_hidden" in item and item["dns_hidden"] is not None
+            else int(existing["dns_hidden"])
+        )
+        merged_sort_order = (
+            in_sort_order
+            if "dns_sort_order" in item and item["dns_sort_order"] is not None
+            else int(existing["dns_sort_order"])
+        )
+        merged_dns_desc = (
+            in_dns_desc
+            if "dns_description" in item and item["dns_description"] is not None
+            else str(existing["dns_description"] or "")
+        )
+        merged_is_cdn = (
+            in_is_cdn
+            if "is_cdn" in item and item["is_cdn"] is not None
+            else int(existing["is_cdn"])
+        )
 
         self._conn.execute(
             """
             UPDATE nodes SET
-                name = ?, role = ?, public_ip = ?, public_ipv6 = ?, country_code = ?, mesh_ip = ?, base_domain = ?,
+                name = ?, role = ?, public_ip = ?, public_ipv6 = ?, country_code = ?, country_locked = ?,
+                mesh_ip = ?, base_domain = ?,
                 dns_domain = ?, xhttp_path = ?, ws_path = ?, vless_pub_key = ?,
                 awg_port = ?, wg_pubkey = ?, wg_port = ?,
                 ip_spki_pin = ?, custom_dot_port = ?, dns_capable = ?,
+                dns_hidden = ?, dns_sort_order = ?, dns_description = ?, is_cdn = ?,
                 status = ?, last_seen = ?,
                 updated_at = ?, deleted = ?
             WHERE node_id = ?
@@ -1330,6 +1892,7 @@ class MeshDB:
                 str(item.get("public_ip") or ""),
                 merged_ipv6,
                 merged_cc,
+                merged_cc_locked,
                 str(item.get("mesh_ip") or ""),
                 str(item.get("base_domain") or ""),
                 str(item.get("dns_domain") or ""),
@@ -1342,12 +1905,124 @@ class MeshDB:
                 merged_spki,
                 merged_dot_port,
                 merged_dns_cap,
+                merged_dns_hidden,
+                merged_sort_order,
+                merged_dns_desc,
+                merged_is_cdn,
                 merged_status,
                 merged_seen,
                 in_ts,
                 in_del,
                 nid,
             ),
+        )
+        return True
+
+    def _merge_external_dns(self, item: dict[str, Any]) -> bool:
+        did = str(item.get("dns_id") or "").strip()
+        if not did:
+            return False
+        in_ts = int(item.get("updated_at") or 0)
+        in_del = 1 if int(item.get("deleted") or 0) else 0
+
+        try:
+            clean_doh = normalize_doh_url_input(str(item.get("doh_url") or ""))
+        except ValueError:
+            if in_del:
+                clean_doh = str(item.get("doh_url") or "https://deleted.invalid/dns-query")
+            else:
+                return False
+
+        try:
+            clean_dot = normalize_dot_url_input(str(item.get("dot_url") or ""))
+        except ValueError:
+            clean_dot = ""
+
+        try:
+            clean_cc = sanitize_country_code(str(item.get("country_code") or ""))
+        except ValueError:
+            clean_cc = ""
+
+        existing = self._conn.execute(
+            "SELECT updated_at, deleted FROM external_dns WHERE dns_id = ?", (did,)
+        ).fetchone()
+        if existing is not None and not self._should_apply_lww(
+            int(existing["updated_at"]), int(existing["deleted"]), in_ts, in_del
+        ):
+            return False
+
+        clean_name = sanitize_note(str(item.get("name") or ""), max_len=64) or did
+        clean_desc = sanitize_note(str(item.get("description") or ""), max_len=160)
+        clean_ip = sanitize_ip_str(str(item.get("ip") or ""))
+        clean_ipv6 = sanitize_ip_str(str(item.get("ipv6") or ""))
+        is_cdn_val = 1 if int(item.get("is_cdn") or 0) else 0
+        enabled_val = 0 if in_del else (1 if int(item.get("enabled") if item.get("enabled") is not None else 1) else 0)
+        order_val = max(-9999, min(99999, int(item.get("sort_order") if item.get("sort_order") is not None else 100)))
+
+        self._conn.execute(
+            """
+            INSERT INTO external_dns (
+                dns_id, name, description, country_code, doh_url, dot_url,
+                ip, ipv6, is_cdn, enabled, sort_order, updated_at, deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(dns_id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                country_code = excluded.country_code,
+                doh_url = excluded.doh_url,
+                dot_url = excluded.dot_url,
+                ip = excluded.ip,
+                ipv6 = excluded.ipv6,
+                is_cdn = excluded.is_cdn,
+                enabled = excluded.enabled,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at,
+                deleted = excluded.deleted
+            """,
+            (
+                did,
+                clean_name,
+                clean_desc,
+                clean_cc,
+                clean_doh,
+                clean_dot,
+                clean_ip,
+                clean_ipv6,
+                is_cdn_val,
+                enabled_val,
+                order_val,
+                in_ts,
+                in_del,
+            ),
+        )
+        return True
+
+    def _merge_cluster_setting(self, item: dict[str, Any]) -> bool:
+        key = str(item.get("key") or "").strip()
+        if not key or len(key) > 64:
+            return False
+        in_ts = int(item.get("updated_at") or 0)
+        in_del = 1 if int(item.get("deleted") or 0) else 0
+
+        existing = self._conn.execute(
+            "SELECT updated_at, deleted FROM cluster_settings WHERE key = ?", (key,)
+        ).fetchone()
+        if existing is not None and not self._should_apply_lww(
+            int(existing["updated_at"]), int(existing["deleted"]), in_ts, in_del
+        ):
+            return False
+
+        clean_val = sanitize_note(str(item.get("value") or ""), max_len=512)
+        self._conn.execute(
+            """
+            INSERT INTO cluster_settings (key, value, updated_at, deleted)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at,
+                deleted = excluded.deleted
+            """,
+            (key, clean_val, in_ts, in_del),
         )
         return True
 

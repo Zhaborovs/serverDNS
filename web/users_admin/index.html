@@ -46,13 +46,58 @@
   .login-card p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
   .field { margin-bottom: 12px; }
   .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
-  input[type="text"], input[type="password"] {
+  input[type="text"], input[type="password"], input[type="number"], select {
     width: 100%; background: #0d121c; color: var(--text);
     border: 1px solid var(--border); border-radius: 9px;
     padding: 9px 12px; font-size: 14px; outline: none;
   }
-  input[type="text"]:focus, input[type="password"]:focus { border-color: var(--accent); }
+  input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus { border-color: var(--accent); }
+  .input-compact { padding: 6px 9px; font-size: 13px; border-radius: 7px; }
   .err-msg { color: var(--red); font-size: 13px; margin: 8px 0 0; min-height: 18px; }
+
+  /* Navigation Tabs */
+  .nav-tabs {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
+  }
+  .nav-tab {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 700;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    cursor: pointer; transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .nav-tab:hover { background: var(--card-alt); color: var(--text); }
+  .nav-tab.active {
+    background: rgba(59,130,246,0.16); border-color: var(--accent); color: #fff;
+  }
+  .section-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .section-title { font-size: 15px; font-weight: 700; }
+  .section-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .chk-row {
+    display: inline-flex; align-items: center; gap: 7px; font-size: 12px;
+    color: var(--text); cursor: pointer; user-select: none;
+  }
+  .chk-row input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+  .ext-grid {
+    display: grid;
+    grid-template-columns: minmax(160px, 1.1fr) minmax(230px, 1.6fr) minmax(170px, 1.2fr) 90px;
+    gap: 10px; margin-bottom: 10px;
+  }
+  .ext-grid-2 {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.2fr) minmax(150px, 1fr) auto auto;
+    gap: 10px; align-items: end;
+  }
+  @media (max-width: 920px) {
+    .ext-grid, .ext-grid-2 { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 580px) {
+    .ext-grid, .ext-grid-2 { grid-template-columns: 1fr; }
+  }
+  .mono-url { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; word-break: break-all; }
+  .b-cdn { background: rgba(59,130,246,0.18); color: #60a5fa; }
 
   /* Top Header & Cluster Health */
   .topbar {
@@ -179,7 +224,7 @@
   <div class="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>Combain • Пользователи</span>
+      <span>Combain • Панель кластера</span>
       <span id="serverHostPill" class="host-pill"></span>
     </div>
     <div id="nodesBar" class="nodes-bar"></div>
@@ -189,70 +234,191 @@
     </div>
   </div>
 
-  <!-- Быстрое создание за 3 секунды -->
-  <div class="quick-card">
-    <div class="quick-title">
-      <span>⚡ Быстрое создание доступа (можно писать по-русски — логин создастся автоматически)</span>
-      <span id="translitHint" style="color:var(--accent)"></span>
-    </div>
-    <div class="quick-grid">
-      <div>
-        <span class="mini-label">Имя человека или логин</span>
-        <input id="newName" type="text" placeholder="напр. Мама или ivan">
-      </div>
-      <div>
-        <span class="mini-label">Код входа (Crockford)</span>
-        <div class="code-row">
-          <input id="newCode" type="text" spellcheck="false">
-          <button id="regenCodeBtn" class="btn btn-sm" type="button" title="Сгенерировать другой код">🎲</button>
-        </div>
-      </div>
-      <div>
-        <span class="mini-label">Лимит устройств</span>
-        <div id="devChips" class="chip-group">
-          <button class="chip" data-val="1" type="button">1</button>
-          <button class="chip active" data-val="3" type="button">3</button>
-          <button class="chip" data-val="5" type="button">5</button>
-          <button class="chip" data-val="10" type="button">10</button>
-        </div>
-      </div>
-      <div>
-        <span class="mini-label">Срок действия</span>
-        <div id="dayChips" class="chip-group">
-          <button class="chip active" data-val="0" type="button">∞</button>
-          <button class="chip" data-val="30" type="button">30д</button>
-          <button class="chip" data-val="90" type="button">90д</button>
-          <button class="chip" data-val="365" type="button">1г</button>
-        </div>
-      </div>
-      <div>
-        <button id="createBtn" class="btn btn-primary" style="width:100%;padding:9px 14px" type="button">
-          + Создать и скопировать для ТГ
-        </button>
-      </div>
-    </div>
-    <div id="createErr" class="err-msg" style="min-height:0"></div>
+  <!-- Переключатель разделов -->
+  <div class="nav-tabs">
+    <button id="tabUsersBtn" class="nav-tab active" type="button">👥 Пользователи и доступы</button>
+    <button id="tabDnsBtn" class="nav-tab" type="button">🌐 Управление DNS-списком</button>
   </div>
 
-  <!-- Таблица пользователей -->
-  <div class="table-card">
-    <div class="table-toolbar">
-      <input id="searchInput" class="search-box" type="text" placeholder="Поиск по имени, логину, устройству или IP...">
-      <span id="statsLabel" class="stats-text"></span>
+  <!-- Вкладка 1: Пользователи -->
+  <div id="usersTabView">
+    <!-- Быстрое создание за 3 секунды -->
+    <div class="quick-card">
+      <div class="quick-title">
+        <span>⚡ Быстрое создание доступа (можно писать по-русски — логин создастся автоматически)</span>
+        <span id="translitHint" style="color:var(--accent)"></span>
+      </div>
+      <div class="quick-grid">
+        <div>
+          <span class="mini-label">Имя человека или логин</span>
+          <input id="newName" type="text" placeholder="напр. Мама или ivan">
+        </div>
+        <div>
+          <span class="mini-label">Код входа (Crockford)</span>
+          <div class="code-row">
+            <input id="newCode" type="text" spellcheck="false">
+            <button id="regenCodeBtn" class="btn btn-sm" type="button" title="Сгенерировать другой код">🎲</button>
+          </div>
+        </div>
+        <div>
+          <span class="mini-label">Лимит устройств</span>
+          <div id="devChips" class="chip-group">
+            <button class="chip" data-val="1" type="button">1</button>
+            <button class="chip active" data-val="3" type="button">3</button>
+            <button class="chip" data-val="5" type="button">5</button>
+            <button class="chip" data-val="10" type="button">10</button>
+          </div>
+        </div>
+        <div>
+          <span class="mini-label">Срок действия</span>
+          <div id="dayChips" class="chip-group">
+            <button class="chip active" data-val="0" type="button">∞</button>
+            <button class="chip" data-val="30" type="button">30д</button>
+            <button class="chip" data-val="90" type="button">90д</button>
+            <button class="chip" data-val="365" type="button">1г</button>
+          </div>
+        </div>
+        <div>
+          <button id="createBtn" class="btn btn-primary" style="width:100%;padding:9px 14px" type="button">
+            + Создать и скопировать для ТГ
+          </button>
+        </div>
+      </div>
+      <div id="createErr" class="err-msg" style="min-height:0"></div>
     </div>
-    <div class="table-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>Пользователь</th>
-            <th>Статус</th>
-            <th>Устройства</th>
-            <th>Срок</th>
-            <th>Быстрые действия</th>
-          </tr>
-        </thead>
-        <tbody id="usersTbody"></tbody>
-      </table>
+
+    <!-- Таблица пользователей -->
+    <div class="table-card">
+      <div class="table-toolbar">
+        <input id="searchInput" class="search-box" type="text" placeholder="Поиск по имени, логину, устройству или IP...">
+        <span id="statsLabel" class="stats-text"></span>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Пользователь</th>
+              <th>Статус</th>
+              <th>Устройства</th>
+              <th>Срок</th>
+              <th>Быстрые действия</th>
+            </tr>
+          </thead>
+          <tbody id="usersTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Вкладка 2: Управление DNS-списком и локациями нод -->
+  <div id="dnsTabView" class="hidden">
+    <!-- Глобальная настройка автовыбора -->
+    <div class="quick-card" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px">
+      <div>
+        <div style="font-weight:700;font-size:14px">Режим выбора DNS в клиентском приложении</div>
+        <div class="section-sub">По умолчанию клиент подключается строго к первому серверу из вашего списка (или выбранному вручную) и не прыгает сам между серверами.</div>
+      </div>
+      <label class="chk-row" style="font-size:13px;font-weight:600">
+        <input id="dnsAllowAutoChk" type="checkbox">
+        <span>Показывать в клиенте пункт «⚡ Автоматический выбор»</span>
+      </label>
+    </div>
+
+    <!-- Секция 1: Собственные серверы Combain -->
+    <div class="table-card" style="margin-bottom:18px">
+      <div class="section-head">
+        <div>
+          <div class="section-title">1. Собственные серверы Combain</div>
+          <div class="section-sub">Ручное сохранение страны ставит замок 🔒 — авто-GeoIP по российскому RIPE-блоку хостера больше никогда не сбросит локацию при обновлениях. Для чисто транзитного РФ-релея снимите галочку «В списке DNS».</div>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Сервер (название в клиенте)</th>
+              <th style="width:115px">Страна (ISO)</th>
+              <th style="width:190px">Роль ноды</th>
+              <th>Описание / подпись</th>
+              <th style="width:92px">Порядок</th>
+              <th style="width:190px">Отображение</th>
+              <th style="width:120px">Действие</th>
+            </tr>
+          </thead>
+          <tbody id="combainNodesTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Секция 2: Сторонние и резервные DNS-серверы -->
+    <div class="quick-card">
+      <div class="quick-title">
+        <span id="extFormTitle">➕ Добавить сторонний или резервный DoH DNS-сервер (синхронизируется на все ноды)</span>
+        <span id="extFormModeHint" style="color:var(--amber)"></span>
+      </div>
+      <div class="ext-grid">
+        <div>
+          <span class="mini-label">Название в приложении *</span>
+          <input id="extName" type="text" placeholder="напр. Comss.one DNS">
+        </div>
+        <div>
+          <span class="mini-label">Ссылка DoH (HTTPS) *</span>
+          <input id="extDohUrl" type="text" spellcheck="false" placeholder="https://dns.comss.one/dns-query">
+        </div>
+        <div>
+          <span class="mini-label">Короткое описание</span>
+          <input id="extDesc" type="text" placeholder="напр. ИИ, игры и обновления">
+        </div>
+        <div>
+          <span class="mini-label">Страна (ISO)</span>
+          <input id="extCountry" type="text" maxlength="2" placeholder="NL / DE">
+        </div>
+      </div>
+      <div class="ext-grid-2">
+        <div>
+          <span class="mini-label">DoT (необязательно, только стандартный порт)</span>
+          <input id="extDotUrl" type="text" spellcheck="false" placeholder="tls://... (оставьте пустым для /p2)">
+        </div>
+        <div>
+          <span class="mini-label">IPv4 (необязательно — клиент резолвит сам)</span>
+          <input id="extIp" type="text" spellcheck="false" placeholder="пусто для CDN / Anycast">
+        </div>
+        <div style="padding-bottom:6px">
+          <label class="chk-row">
+            <input id="extIsCdn" type="checkbox">
+            <span>Скрыть за галочкой «Резервные через CDN»</span>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button id="extSubmitBtn" class="btn btn-primary" type="button">+ Добавить DNS</button>
+          <button id="extCancelEditBtn" class="btn hidden" type="button">Отмена</button>
+        </div>
+      </div>
+      <div id="extErr" class="err-msg" style="min-height:0"></div>
+    </div>
+
+    <div class="table-card">
+      <div class="section-head">
+        <div>
+          <div class="section-title">2. Сторонние и резервные DNS-серверы в списке клиентов</div>
+          <div class="section-sub">Отображаются в клиентском приложении сразу после ваших собственных серверов Combain в указанном ниже порядке.</div>
+        </div>
+        <span id="extStatsLabel" class="stats-text"></span>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:110px">Порядок</th>
+              <th>Название и описание</th>
+              <th>Адрес DoH / DoT</th>
+              <th style="width:105px">Статус</th>
+              <th style="width:210px">Действия</th>
+            </tr>
+          </thead>
+          <tbody id="extDnsTbody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
@@ -266,6 +432,9 @@
   var basePath = window.location.pathname.replace(/\/+$/, "");
   var csrfToken = "";
   var allUsers = [];
+  var allNodes = [];
+  var allExternalDns = [];
+  var editingExtDnsId = "";
   var expandedUsers = {};
   // Кэш одноразовых карточек с паролем в памяти вкладки сразу после создания / ротации
   var freshCardsByUser = {};
@@ -559,21 +728,325 @@
     });
   }
 
+  function renderCombainNodes() {
+    var tbody = document.getElementById("combainNodesTbody");
+    tbody.replaceChildren();
+
+    if (!allNodes || allNodes.length === 0) {
+      var trEmpty = el("tr");
+      var tdEmpty = el("td", "", "Ноды кластера пока не инициализированы в mesh.db.");
+      tdEmpty.colSpan = 7;
+      tdEmpty.style.color = "var(--muted)";
+      tdEmpty.style.textAlign = "center";
+      tdEmpty.style.padding = "22px";
+      trEmpty.appendChild(tdEmpty);
+      tbody.appendChild(trEmpty);
+      return;
+    }
+
+    allNodes.forEach(function(n) {
+      var tr = el("tr");
+
+      // 1. Name + domain/IP + local badge
+      var tdName = el("td");
+      var inName = el("input", "input-compact");
+      inName.type = "text";
+      inName.value = n.name || "";
+      inName.placeholder = n.node_id;
+      tdName.appendChild(inName);
+      var metaRow = el("div", "note-sub");
+      metaRow.textContent = (n.dns_domain || n.base_domain || n.public_ip || n.node_id) +
+        (n.is_local ? " • [этот сервер]" : "") +
+        (n.status === "online" ? " • online" : " • offline");
+      tdName.appendChild(metaRow);
+      tr.appendChild(tdName);
+
+      // 2. Country ISO + lock badge
+      var tdCc = el("td");
+      var ccWrap = el("div", "code-row");
+      ccWrap.style.alignItems = "center";
+      var inCc = el("input", "input-compact");
+      inCc.type = "text";
+      inCc.maxLength = 2;
+      inCc.style.width = "64px";
+      inCc.style.textTransform = "uppercase";
+      inCc.placeholder = "DE";
+      inCc.value = (n.country_code || "").toUpperCase();
+      ccWrap.appendChild(inCc);
+      if (n.country_locked) {
+        var lockSpan = el("span", "badge b-ok", "🔒");
+        lockSpan.title = "Страна закреплена вручную (авто-GeoIP отключён)";
+        ccWrap.appendChild(lockSpan);
+      }
+      tdCc.appendChild(ccWrap);
+      tr.appendChild(tdCc);
+
+      // 3. Role select
+      var tdRole = el("td");
+      var selRole = el("select", "input-compact");
+      var optExit = el("option", "", "Зарубежный (Exit)");
+      optExit.value = "exit";
+      var optRelay = el("option", "", "РФ транзит (Relay)");
+      optRelay.value = "ru_relay";
+      selRole.append(optExit, optRelay);
+      selRole.value = n.role === "ru_relay" ? "ru_relay" : "exit";
+      tdRole.appendChild(selRole);
+      tr.appendChild(tdRole);
+
+      // 4. Description
+      var tdDesc = el("td");
+      var inDesc = el("input", "input-compact");
+      inDesc.type = "text";
+      inDesc.placeholder = "напр. Основной Smart DNS";
+      inDesc.value = n.dns_description || "";
+      tdDesc.appendChild(inDesc);
+      tr.appendChild(tdDesc);
+
+      // 5. Sort order
+      var tdOrd = el("td");
+      var inOrd = el("input", "input-compact");
+      inOrd.type = "number";
+      inOrd.value = String(n.dns_sort_order !== undefined ? n.dns_sort_order : 100);
+      tdOrd.appendChild(inOrd);
+      tr.appendChild(tdOrd);
+
+      // 6. Checkboxes: visible in DNS (!dns_hidden) + is_cdn
+      var tdOpts = el("td");
+      var optsCol = el("div");
+      optsCol.style.display = "flex";
+      optsCol.style.flexDirection = "column";
+      optsCol.style.gap = "5px";
+
+      var lblVis = el("label", "chk-row");
+      var chkVis = document.createElement("input");
+      chkVis.type = "checkbox";
+      chkVis.checked = !n.dns_hidden;
+      lblVis.append(chkVis, el("span", "", "В списке DNS"));
+
+      var lblCdn = el("label", "chk-row");
+      var chkCdn = document.createElement("input");
+      chkCdn.type = "checkbox";
+      chkCdn.checked = !!n.is_cdn;
+      lblCdn.append(chkCdn, el("span", "", "Скрыть за CDN"));
+
+      optsCol.append(lblVis, lblCdn);
+      tdOpts.appendChild(optsCol);
+      tr.appendChild(tdOpts);
+
+      // 7. Save button
+      var tdSave = el("td");
+      var btnSave = el("button", "btn btn-sm btn-accent", "💾 Сохранить");
+      btnSave.type = "button";
+      btnSave.addEventListener("click", function() {
+        var ccVal = inCc.value.trim().toUpperCase();
+        apiFetch("/api/dns/node", "POST", {
+          node_id: n.node_id,
+          name: inName.value.trim(),
+          country_code: ccVal,
+          country_locked: true,
+          role: selRole.value,
+          dns_description: inDesc.value.trim(),
+          dns_sort_order: parseInt(inOrd.value, 10) || 100,
+          dns_hidden: !chkVis.checked,
+          is_cdn: chkCdn.checked
+        }).then(function(res) {
+          if (res.status === 200 && res.body.ok) {
+            showToast("Настройки ноды «" + (inName.value.trim() || n.node_id) + "» сохранены 🔒");
+            if (res.body.overview) applyOverview(res.body.overview);
+            else loadOverview();
+          } else {
+            showToast("Ошибка: " + (res.body.message || res.body.error || res.status));
+          }
+        });
+      });
+      tdSave.appendChild(btnSave);
+      tr.appendChild(tdSave);
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  function resetExtDnsForm() {
+    editingExtDnsId = "";
+    document.getElementById("extFormTitle").textContent = "➕ Добавить сторонний или резервный DoH DNS-сервер (синхронизируется на все ноды)";
+    document.getElementById("extFormModeHint").textContent = "";
+    document.getElementById("extName").value = "";
+    document.getElementById("extDohUrl").value = "";
+    document.getElementById("extDesc").value = "";
+    document.getElementById("extCountry").value = "";
+    document.getElementById("extDotUrl").value = "";
+    document.getElementById("extIp").value = "";
+    document.getElementById("extIsCdn").checked = false;
+    document.getElementById("extSubmitBtn").textContent = "+ Добавить DNS";
+    document.getElementById("extCancelEditBtn").classList.add("hidden");
+    document.getElementById("extErr").textContent = "";
+  }
+
+  function beginEditExtDns(ext) {
+    editingExtDnsId = ext.dns_id;
+    document.getElementById("extFormTitle").textContent = "✏️ Редактирование стороннего DNS-сервера";
+    document.getElementById("extFormModeHint").textContent = "ID: " + ext.dns_id;
+    document.getElementById("extName").value = ext.name || "";
+    document.getElementById("extDohUrl").value = ext.doh_url || "";
+    document.getElementById("extDesc").value = ext.description || "";
+    document.getElementById("extCountry").value = ext.country_code || "";
+    document.getElementById("extDotUrl").value = ext.dot_url || "";
+    document.getElementById("extIp").value = ext.ip || "";
+    document.getElementById("extIsCdn").checked = !!ext.is_cdn;
+    document.getElementById("extSubmitBtn").textContent = "💾 Сохранить изменения";
+    document.getElementById("extCancelEditBtn").classList.remove("hidden");
+    document.getElementById("extErr").textContent = "";
+    document.getElementById("extName").focus();
+  }
+
+  function renderExternalDns() {
+    var tbody = document.getElementById("extDnsTbody");
+    tbody.replaceChildren();
+    var enabledCnt = allExternalDns.filter(function(x) { return x.enabled; }).length;
+    var cdnCnt = allExternalDns.filter(function(x) { return x.enabled && x.is_cdn; }).length;
+    document.getElementById("extStatsLabel").textContent =
+      "Всего: " + allExternalDns.length + " • Включено: " + enabledCnt + (cdnCnt > 0 ? " (за CDN: " + cdnCnt + ")" : "");
+
+    if (allExternalDns.length === 0) {
+      var trEmpty = el("tr");
+      var tdEmpty = el("td", "", "Сторонних DNS пока нет. Добавьте публичный или резервный DoH выше — он появится у всех пользователей.");
+      tdEmpty.colSpan = 5;
+      tdEmpty.style.color = "var(--muted)";
+      tdEmpty.style.textAlign = "center";
+      tdEmpty.style.padding = "24px";
+      trEmpty.appendChild(tdEmpty);
+      tbody.appendChild(trEmpty);
+      return;
+    }
+
+    allExternalDns.forEach(function(ext, idx) {
+      var tr = el("tr");
+
+      // 1. Order + Up/Down buttons
+      var tdOrd = el("td");
+      var ordRow = el("div", "actions-row");
+      ordRow.style.alignItems = "center";
+      var btnUp = el("button", "btn btn-sm", "↑");
+      btnUp.type = "button";
+      btnUp.disabled = idx === 0;
+      if (idx === 0) btnUp.style.opacity = "0.4";
+      btnUp.addEventListener("click", function() {
+        extDnsAction({ action: "move", dns_id: ext.dns_id, direction: "up" });
+      });
+
+      var btnDown = el("button", "btn btn-sm", "↓");
+      btnDown.type = "button";
+      btnDown.disabled = idx === allExternalDns.length - 1;
+      if (idx === allExternalDns.length - 1) btnDown.style.opacity = "0.4";
+      btnDown.addEventListener("click", function() {
+        extDnsAction({ action: "move", dns_id: ext.dns_id, direction: "down" });
+      });
+
+      ordRow.append(btnUp, btnDown);
+      tdOrd.appendChild(ordRow);
+      tr.appendChild(tdOrd);
+
+      // 2. Name + badges + description
+      var tdInfo = el("td");
+      var titleLine = el("div", "actions-row");
+      titleLine.style.alignItems = "center";
+      var ccPrefix = ext.country_code ? "[" + ext.country_code + "] " : "🌐 ";
+      titleLine.appendChild(el("span", "user-cell", ccPrefix + ext.name));
+      if (ext.is_cdn) {
+        titleLine.appendChild(el("span", "badge b-cdn", "CDN"));
+      }
+      tdInfo.appendChild(titleLine);
+      if (ext.description) {
+        tdInfo.appendChild(el("div", "note-sub", ext.description));
+      }
+      tr.appendChild(tdInfo);
+
+      // 3. DoH / DoT / IP
+      var tdUrl = el("td");
+      tdUrl.appendChild(el("div", "mono-url", ext.doh_url));
+      var subParts = [];
+      if (ext.dot_hostname) subParts.push("DoT: " + ext.dot_hostname);
+      else subParts.push("Только DoH (кастомный путь)");
+      if (ext.ip) subParts.push("IP: " + ext.ip);
+      tdUrl.appendChild(el("div", "note-sub", subParts.join(" • ")));
+      tr.appendChild(tdUrl);
+
+      // 4. Status
+      var tdSt = el("td");
+      tdSt.appendChild(el("span", ext.enabled ? "badge b-ok" : "badge b-warn", ext.enabled ? "Активен" : "Пауза"));
+      tr.appendChild(tdSt);
+
+      // 5. Actions
+      var tdAct = el("td");
+      var actRow = el("div", "actions-row");
+
+      var btnEdit = el("button", "btn btn-sm", "Изменить");
+      btnEdit.type = "button";
+      btnEdit.addEventListener("click", function() { beginEditExtDns(ext); });
+
+      var btnTog = el("button", "btn btn-sm", ext.enabled ? "Пауза" : "Включить");
+      btnTog.type = "button";
+      btnTog.addEventListener("click", function() {
+        extDnsAction({ action: "toggle_enabled", dns_id: ext.dns_id, enabled: !ext.enabled }, function() {
+          showToast(ext.enabled ? "DNS поставлен на паузу" : "DNS включён");
+        });
+      });
+
+      var btnDel = el("button", "btn btn-sm btn-danger", "🗑");
+      btnDel.type = "button";
+      btnDel.title = "Удалить DNS из списка";
+      btnDel.addEventListener("click", function() {
+        if (!window.confirm("Удалить сторонний DNS «" + ext.name + "» со всех нод кластера?")) return;
+        extDnsAction({ action: "delete", dns_id: ext.dns_id }, function() {
+          if (editingExtDnsId === ext.dns_id) resetExtDnsForm();
+          showToast("Сторонний DNS удалён");
+        });
+      });
+
+      actRow.append(btnEdit, btnTog, btnDel);
+      tdAct.appendChild(actRow);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  function extDnsAction(payload, onDone) {
+    apiFetch("/api/dns/external", "POST", payload).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        if (onDone) onDone(res.body);
+        if (res.body.overview) applyOverview(res.body.overview);
+        else loadOverview();
+      } else {
+        showToast("Ошибка: " + (res.body.message || res.body.error || res.status));
+      }
+    });
+  }
+
+  function applyOverview(b) {
+    document.getElementById("serverHostPill").textContent = (b.server && b.server.host) || "";
+    var codeInput = document.getElementById("newCode");
+    if (!codeInput.value && b.server && b.server.next_suggested_code) {
+      codeInput.value = b.server.next_suggested_code;
+    }
+    allNodes = b.nodes || [];
+    allExternalDns = b.external_dns || [];
+    allUsers = b.users || [];
+    var allowAuto = !!(b.dns_settings && b.dns_settings.dns_allow_auto);
+    document.getElementById("dnsAllowAutoChk").checked = allowAuto;
+    renderNodes(allNodes);
+    renderUsers();
+    renderCombainNodes();
+    renderExternalDns();
+  }
+
   function loadOverview() {
     return apiFetch("/api/overview", "GET").then(function(res) {
       if (res.status === 401) {
         showLogin();
         return;
       }
-      var b = res.body;
-      document.getElementById("serverHostPill").textContent = (b.server && b.server.host) || "";
-      var codeInput = document.getElementById("newCode");
-      if (!codeInput.value && b.server && b.server.next_suggested_code) {
-        codeInput.value = b.server.next_suggested_code;
-      }
-      renderNodes(b.nodes || []);
-      allUsers = b.users || [];
-      renderUsers();
+      applyOverview(res.body || {});
     });
   }
 
@@ -707,6 +1180,77 @@
   }
 
   document.getElementById("searchInput").addEventListener("input", renderUsers);
+
+  // Tab navigation
+  function switchTab(tabName) {
+    var isDns = tabName === "dns";
+    document.getElementById("tabUsersBtn").classList.toggle("active", !isDns);
+    document.getElementById("tabDnsBtn").classList.toggle("active", isDns);
+    document.getElementById("usersTabView").classList.toggle("hidden", isDns);
+    document.getElementById("dnsTabView").classList.toggle("hidden", !isDns);
+  }
+  document.getElementById("tabUsersBtn").addEventListener("click", function() { switchTab("users"); });
+  document.getElementById("tabDnsBtn").addEventListener("click", function() { switchTab("dns"); });
+
+  // Global dns_allow_auto toggle
+  document.getElementById("dnsAllowAutoChk").addEventListener("change", function(e) {
+    var allow = !!e.target.checked;
+    apiFetch("/api/dns/settings", "POST", { dns_allow_auto: allow }).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        showToast(allow ? "Пункт «Автоматический выбор» включён" : "Пункт «Автоматический выбор» скрыт");
+      } else {
+        e.target.checked = !allow;
+        showToast("Ошибка сохранения настройки");
+      }
+    });
+  });
+
+  // External DNS create/update form
+  document.getElementById("extCancelEditBtn").addEventListener("click", resetExtDnsForm);
+  document.getElementById("extSubmitBtn").addEventListener("click", submitExtDnsForm);
+
+  function submitExtDnsForm() {
+    var errEl = document.getElementById("extErr");
+    errEl.textContent = "";
+    var name = document.getElementById("extName").value.trim();
+    var dohUrl = document.getElementById("extDohUrl").value.trim();
+    if (!name) {
+      errEl.textContent = "Введите название DNS-сервера.";
+      return;
+    }
+    if (!dohUrl) {
+      errEl.textContent = "Введите HTTPS-адрес DoH (например https://dns.comss.one/dns-query).";
+      return;
+    }
+    if (dohUrl.toLowerCase().indexOf("tls://") === 0) {
+      errEl.textContent = "В поле DoH указан адрес DoT (tls://). Вставьте ссылку вида https://.../dns-query.";
+      return;
+    }
+
+    var payload = {
+      action: editingExtDnsId ? "update" : "create",
+      name: name,
+      doh_url: dohUrl,
+      description: document.getElementById("extDesc").value.trim(),
+      country_code: document.getElementById("extCountry").value.trim().toUpperCase(),
+      dot_url: document.getElementById("extDotUrl").value.trim(),
+      ip: document.getElementById("extIp").value.trim(),
+      is_cdn: document.getElementById("extIsCdn").checked
+    };
+    if (editingExtDnsId) payload.dns_id = editingExtDnsId;
+
+    apiFetch("/api/dns/external", "POST", payload).then(function(res) {
+      if (res.status === 200 && res.body.ok) {
+        var wasEdit = !!editingExtDnsId;
+        resetExtDnsForm();
+        if (res.body.overview) applyOverview(res.body.overview);
+        else loadOverview();
+        showToast(wasEdit ? "Изменения DNS сохранены" : "✓ Сторонний DNS добавлен в список");
+      } else {
+        errEl.textContent = res.body.message || ("Ошибка: " + (res.body.error || res.status));
+      }
+    });
+  }
 
   // Initial session check
   apiFetch("/api/session", "GET").then(function(res) {

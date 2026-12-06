@@ -258,6 +258,9 @@ main() {
         mesh|cluster)
             mod_mesh_menu
             ;;
+        dns|location)
+            mod_mesh_dns_and_location_menu
+            ;;
         service)
             mod_service_menu
             ;;
