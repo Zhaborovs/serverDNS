@@ -847,8 +847,35 @@ def update_env_file(env_path: Path, updates: dict[str, str]) -> bool:
         return False
 
 
+def _extract_env_value(raw_val: str) -> str:
+    """Extract shell-style `VALUE` from `"8446"  # inline comment` or `8446 # comment` without `eval`."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        q = val[0]
+        out_chars: list[str] = []
+        i = 1
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\" and q == '"' and i + 1 < len(val):
+                out_chars.append(val[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                return "".join(out_chars)
+            out_chars.append(ch)
+            i += 1
+        return "".join(out_chars)
+    # Unquoted value: strip trailing ` # comment`
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+            return val[:idx].strip()
+    return val
+
+
 def parse_env_file(env_path: Path) -> dict[str, str]:
-    """Safely parse KEY="VALUE" pairs from `/etc/server-combain/state.env` without shell execution."""
+    """Safely parse KEY="VALUE" pairs (including inline `#` comments) from `/etc/server-combain/state.env`."""
     result: dict[str, str] = {}
     if not env_path.is_file():
         return result
@@ -860,11 +887,7 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
             if line.startswith("export "):
                 line = line[7:].strip()
             key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-                val = val[1:-1]
-            result[key] = val
+            result[key.strip()] = _extract_env_value(val)
     except Exception:
         pass
     return result

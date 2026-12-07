@@ -1836,7 +1836,9 @@ class TestCombainMesh(unittest.TestCase):
         (usa_dir / "custom_geo_domains.list").write_text("cursor.com\n", encoding="utf-8")
         (usa_dir / "excluded_geo_domains.list").write_text("2ip.ru\n", encoding="utf-8")
         (de_dir / "state.env").write_text(
-            'BASE_DOMAIN="german.example.net"\nSERVER_IP="199.242.187.5"\n',
+            'BASE_DOMAIN="german.example.net"\n'
+            'SERVER_IP="199.242.187.5"\n'
+            'NGINX_INTERNAL_PP_PORT="8446"     # Внутренний порт Nginx с PROXY protocol (честный клиентский IP от sniproxy)\n',
             encoding="utf-8",
         )
 
