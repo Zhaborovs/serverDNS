@@ -226,7 +226,8 @@ mod_sniproxy_sync_domains() {
     # либо из базового пресета при первичной установке до инициализации mesh.db (строго без широких .*google\.com$ хвостов!)
     local geo_rules=""
     local warp_rules="    # Направления в режиме «Байпас WG» на этой ноде не активны"
-    local mesh_db_file="${STATE_DIR}/mesh/mesh.db"
+    local mesh_db_file="${STATE_DIR}/mesh.db"
+    [[ -f "$mesh_db_file" ]] || mesh_db_file="${STATE_DIR}/mesh/mesh.db"
 
     if [[ -f "$mesh_db_file" ]]; then
         local compiled_json=""
@@ -259,7 +260,8 @@ PYEOF
                     [[ -z "$w_dom" ]] && continue
                     local w_esc
                     w_esc="$(_sniproxy_escape_regex "$w_dom")"
-                    warp_rules+="    (^|\\.)${w_esc}\$ 10.200.99.2:14443"$'\n'
+                    warp_rules+="    ^${w_esc}\$ 10.200.99.2:14443"$'\n'
+                    warp_rules+="    .*\\.${w_esc}\$ 10.200.99.2:14443"$'\n'
                 done <<< "$wg_doms_txt"
             fi
             if [[ -n "$proxy_doms_txt" ]]; then
@@ -267,7 +269,8 @@ PYEOF
                     [[ -z "$g_dom" ]] && continue
                     local g_esc
                     g_esc="$(_sniproxy_escape_regex "$g_dom")"
-                    geo_rules+="    (^|\\.)${g_esc}\$ ${geo_upstream}"$'\n'
+                    geo_rules+="    ^${g_esc}\$ ${geo_upstream}"$'\n'
+                    geo_rules+="    .*\\.${g_esc}\$ ${geo_upstream}"$'\n'
                 done <<< "$proxy_doms_txt"
             fi
         fi
@@ -284,7 +287,8 @@ PYEOF
             [[ -z "$g_dom" ]] && continue
             local g_esc
             g_esc="$(_sniproxy_escape_regex "$g_dom")"
-            geo_rules+="    (^|\\.)${g_esc}\$ ${geo_upstream}"$'\n'
+            geo_rules+="    ^${g_esc}\$ ${geo_upstream}"$'\n'
+            geo_rules+="    .*\\.${g_esc}\$ ${geo_upstream}"$'\n'
         done <<< "$effective_domains"
     fi
     if [[ -z "$geo_rules" ]]; then

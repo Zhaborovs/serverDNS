@@ -102,9 +102,9 @@ mod_service_update_local() {
         fi
     fi
 
-    # 7.1. Миграция и горячая синхронизация 3-режимных правил DNS (AdGuard Home + sniproxy + Байпас WG)
-    if [[ -f "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" && -f "${STATE_DIR}/mesh/mesh.db" ]]; then
-        python3 "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" dns-reconcile --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+    # 7.1. Миграция и горячая синхронизация 3-режимных правил DNS (AdGuard Home + sniproxy + автолечение Байпас WG)
+    if [[ -f "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" ]] && [[ -f "${STATE_DIR}/mesh.db" || -f "${STATE_DIR}/mesh/mesh.db" ]]; then
+        python3 "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" dns-reconcile --state-dir "${STATE_DIR}" || true
     elif [[ "${MESH_ROLE:-exit}" == "ru_relay" ]] && command -v sniproxy >/dev/null 2>&1 && declare -f mod_sniproxy_sync_domains >/dev/null 2>&1; then
         mod_sniproxy_sync_domains || true
     fi

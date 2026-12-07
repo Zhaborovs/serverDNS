@@ -1164,7 +1164,13 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
 
 def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
     """List or switch 3-way DNS rule group modes on this node and reconcile AdGuard + SNIProxy."""
-    from scripts.py_helpers.warp_manager import reconcile_local_dns_routing
+    from scripts.py_helpers.warp_manager import (
+        _is_linux_root_runtime,
+        check_wg_tunnel_health,
+        enable_warp_tunnel,
+        get_local_wg_state,
+        reconcile_local_dns_routing,
+    )
 
     db_path = _resolve_db_path(args)
     sdir = _resolve_state_dir(args) or db_path.parent
@@ -1172,14 +1178,43 @@ def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
         db.ensure_default_dns_rules(state_dir=sdir)
         nid = db.get_meta("local_node_id", "") or "local"
 
+        def _heal_wg_if_needed() -> None:
+            if not _is_linux_root_runtime():
+                return
+            node = db.get_node(nid) if nid else None
+            role = str((node or {}).get("role") or "exit")
+            if role == "ru_relay":
+                return
+            local_modes = db.get_node_dns_modes(nid)
+            if not any(v == "wg" for v in local_modes.values()):
+                return
+            cur_wg = get_local_wg_state(sdir, role=role)
+            if cur_wg["mode"] == "off":
+                st_new = enable_warp_tunnel(sdir, role=role)
+            elif cur_wg["status"] != "active":
+                st_new, _ = check_wg_tunnel_health(sdir, role=role)
+            else:
+                return
+            if nid and db.get_node(nid):
+                db.update_node_wg_telemetry(
+                    nid,
+                    wg_mode=str(st_new.get("mode") or "off"),
+                    wg_status=str(st_new.get("status") or "off"),
+                    wg_exit_ip=str(st_new.get("exit_ip") or ""),
+                    wg_exit_country=str(st_new.get("exit_country") or ""),
+                )
+
         if args.command == "dns-reconcile":
+            _heal_wg_if_needed()
             res = reconcile_local_dns_routing(db, sdir, local_node_id=nid)
             if getattr(args, "json", False):
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
+                wg_st = get_local_wg_state(sdir)
                 print(
-                    f"[OK] DNS routing reconciled: adguard={res['adguard_apply']} "
-                    f"proxy={res['proxy_domains_count']} wg={res['wg_domains_count']}"
+                    f"[OK] Маршруты DNS применены: adguard={res['adguard_apply']} "
+                    f"proxy={res['proxy_domains_count']} wg={res['wg_domains_count']} "
+                    f"(WG статус: {wg_st['status']}, IP: {wg_st['exit_ip'] or '-'})"
                 )
             return 0
 
@@ -1189,6 +1224,7 @@ def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print(f"[ERR] {exc}", file=sys.stderr)
                 return 1
+            _heal_wg_if_needed()
             reconcile_local_dns_routing(db, sdir, local_node_id=nid)
             if not getattr(args, "no_sync", False):
                 _best_effort_post_write_sync(args, db)

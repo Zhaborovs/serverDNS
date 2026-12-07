@@ -2005,9 +2005,11 @@ class TestCombainMesh(unittest.TestCase):
             # Verify sniproxy.conf routes Gemini to 10.200.99.2:14443 (NO proxy_protocol!), OpenAI to *:443,
             # excludes 2ip.io, and has NO hardcoded .*google\.com$ catch-all!
             sni_txt = usa_sni_conf.read_text(encoding="utf-8")
-            self.assertIn(r"(^|\.)gemini\.google\.com$ 10.200.99.2:14443", sni_txt)
+            self.assertIn(r"^gemini\.google\.com$ 10.200.99.2:14443", sni_txt)
+            self.assertIn(r".*\.gemini\.google\.com$ 10.200.99.2:14443", sni_txt)
             self.assertNotIn("10.200.99.2:14443 proxy_protocol", sni_txt)
-            self.assertIn(r"(^|\.)chatgpt\.com$ *:443", sni_txt)
+            self.assertIn(r"^chatgpt\.com$ *:443", sni_txt)
+            self.assertIn(r".*\.chatgpt\.com$ *:443", sni_txt)
             self.assertNotIn("2ip\\.io", sni_txt)
             self.assertNotIn(".*google\\.com$", sni_txt)
 
@@ -2066,7 +2068,7 @@ class TestCombainMesh(unittest.TestCase):
             self.assertEqual(st_chk, 200)
             self.assertEqual(json.loads(raw_chk)["wg_local"]["status"], "degraded")
             sni_failopen = usa_sni_conf.read_text(encoding="utf-8")
-            self.assertIn(r"(^|\.)gemini\.google\.com$ *:443", sni_failopen)
+            self.assertIn(r"^gemini\.google\.com$ *:443", sni_failopen)
             self.assertNotIn("10.200.99.2:14443", sni_failopen)
 
             # Restore WARP health -> Gemini routes back through 10.200.99.2:14443!
@@ -2077,7 +2079,7 @@ class TestCombainMesh(unittest.TestCase):
                 headers=usa_hdrs,
                 body=json.dumps({"action": "check"}).encode(),
             )
-            self.assertIn(r"(^|\.)gemini\.google\.com$ 10.200.99.2:14443", usa_sni_conf.read_text(encoding="utf-8"))
+            self.assertIn(r"^gemini\.google\.com$ 10.200.99.2:14443", usa_sni_conf.read_text(encoding="utf-8"))
 
             # 7. Sync LWW delta to GERMAN: catalog (Dev Tools + windsurf.com) is shared,
             # while GERMAN keeps its own independent toggle (`google_gemini == "proxy"`)!

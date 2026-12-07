@@ -134,15 +134,17 @@ mod_adguard_apply_geo_preset() {
     state_load_silent
     log_info "Применение пресета доменов к AdGuardHome.yaml..."
     _agh_sync_certs
-    if [[ -f "${STATE_DIR}/mesh/mesh.db" ]]; then
-        python3 - "${PROJECT_ROOT}" "${STATE_DIR}" "$AGH_CFG" <<'PYEOF'
+    local mesh_db_file="${STATE_DIR}/mesh.db"
+    [[ -f "$mesh_db_file" ]] || mesh_db_file="${STATE_DIR}/mesh/mesh.db"
+    if [[ -f "$mesh_db_file" ]]; then
+        python3 - "${PROJECT_ROOT}" "${STATE_DIR}" "$mesh_db_file" "$AGH_CFG" <<'PYEOF'
 import sys
 from pathlib import Path
-proj_root, state_dir, agh_cfg = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+proj_root, state_dir, db_file, agh_cfg = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 sys.path.insert(0, str(proj_root))
 from scripts.mesh.mesh_db import MeshDB
 from scripts.py_helpers.warp_manager import reconcile_local_dns_routing
-with MeshDB(state_dir / "mesh" / "mesh.db") as db:
+with MeshDB(db_file) as db:
     res = reconcile_local_dns_routing(db, state_dir, project_root=proj_root, agh_config_path=agh_cfg)
     print(f"[OK] Маршруты DNS синхронизированы (режим AdGuard: {res['adguard_apply']}, прокси: {res['proxy_domains_count']}, WG: {res['wg_domains_count']}).")
 PYEOF

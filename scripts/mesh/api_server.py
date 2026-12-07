@@ -1240,7 +1240,7 @@ class _SharedApiContext:
         env = self.load_state_env()
         return str(env.get("MESH_ROLE") or "exit").strip() or "exit"
 
-    def reconcile_local_routing(self) -> dict[str, Any]:
+    def reconcile_local_routing(self, *, defer_main_sniproxy_restart: bool = False) -> dict[str, Any]:
         return reconcile_local_dns_routing(
             self.db,
             self.state_dir,
@@ -1248,6 +1248,7 @@ class _SharedApiContext:
             agh_config_path=self.agh_config_path,
             agh_api_base_url=self.agh_api_base_url,
             sniproxy_conf_path=self.sniproxy_conf_path,
+            defer_main_sniproxy_restart=defer_main_sniproxy_restart,
         )
 
     def reconcile_local_routing_async(self) -> None:
@@ -2992,13 +2993,49 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._sync_local_wg_telemetry_to_db(wg_state)
-        ctx.reconcile_local_routing()
+        ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
         self._trigger_post_admin_sync()
         self._send_json(
             200,
             {"ok": True, "wg_local": wg_state, "overview": self._build_admin_overview()},
             headers,
         )
+
+    def _ensure_local_wg_ready_for_wg_modes(self, has_wg_mode: bool, explicit_auto_warp: bool = False) -> None:
+        """
+        If an admin assigns any group to `🟣 Байпас WG` (`wg`) on an exit node and clicks Save:
+          - If tunnel is still `"off"`, automatically register & bring up `warp_auto`!
+          - If tunnel was `"degraded"`, run `check_wg_tunnel_health` to self-heal before compiling `sniproxy.conf`!
+        """
+        if not has_wg_mode:
+            return
+        ctx = self.server.ctx
+        role = ctx.resolve_local_role()
+        if role == "ru_relay":
+            return
+        cur_wg = get_local_wg_state(ctx.state_dir, role=role)
+        can_auto_provision = (
+            explicit_auto_warp
+            or ctx.warp_http_requester is not None
+            or (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0)
+        )
+        if cur_wg["mode"] == "off" and can_auto_provision:
+            new_wg = enable_warp_tunnel(
+                ctx.state_dir,
+                role=role,
+                http_requester=ctx.warp_http_requester,
+                trace_prober=ctx.warp_trace_prober,
+                netns_applier=ctx.warp_netns_applier,
+            )
+            self._sync_local_wg_telemetry_to_db(new_wg)
+        elif cur_wg["mode"] != "off" and cur_wg["status"] != "active":
+            healed_wg, _ = check_wg_tunnel_health(
+                ctx.state_dir,
+                role=role,
+                trace_prober=ctx.warp_trace_prober,
+                netns_applier=ctx.warp_netns_applier,
+            )
+            self._sync_local_wg_telemetry_to_db(healed_wg)
 
     def _handle_admin_dns_rules(self, data: dict[str, Any], headers: dict[str, str]) -> None:
         action = str(data.get("action") or "").strip().lower()
@@ -3011,22 +3048,12 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 modes_in = data.get("modes")
                 if not isinstance(modes_in, dict):
                     raise ValueError("Параметр modes должен быть словарём {group_id: mode}.")
-                if bool(data.get("auto_enable_warp")):
-                    cur_wg = get_local_wg_state(ctx.state_dir, role=ctx.resolve_local_role())
-                    if cur_wg["mode"] == "off":
-                        new_wg = enable_warp_tunnel(
-                            ctx.state_dir,
-                            role=ctx.resolve_local_role(),
-                            http_requester=ctx.warp_http_requester,
-                            trace_prober=ctx.warp_trace_prober,
-                            netns_applier=ctx.warp_netns_applier,
-                        )
-                        self._sync_local_wg_telemetry_to_db(new_wg)
-                self.server.db.set_node_dns_modes(
-                    local_nid,
-                    {str(k): str(v) for k, v in modes_in.items()},
-                )
-                ctx.reconcile_local_routing()
+                norm_modes = {str(k): str(v) for k, v in modes_in.items()}
+                self.server.db.set_node_dns_modes(local_nid, norm_modes)
+                all_local_modes = self.server.db.get_node_dns_modes(local_nid)
+                wants_wg = any(v == "wg" for v in norm_modes.values()) or any(v == "wg" for v in all_local_modes.values())
+                self._ensure_local_wg_ready_for_wg_modes(wants_wg, explicit_auto_warp=bool(data.get("auto_enable_warp")))
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return
@@ -3034,7 +3061,9 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             if action == "copy_from_node":
                 src_nid = str(data.get("source_node_id") or "").strip()
                 self.server.db.copy_node_dns_modes(src_nid, local_nid)
-                ctx.reconcile_local_routing()
+                all_local_modes = self.server.db.get_node_dns_modes(local_nid)
+                self._ensure_local_wg_ready_for_wg_modes(any(v == "wg" for v in all_local_modes.values()))
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return
@@ -3051,7 +3080,8 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 )
                 if data.get("local_mode") is not None:
                     self.server.db.set_node_dns_modes(local_nid, {grp["group_id"]: str(data["local_mode"])})
-                ctx.reconcile_local_routing()
+                    self._ensure_local_wg_ready_for_wg_modes(str(data["local_mode"]) == "wg")
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(
                     200,
@@ -3076,7 +3106,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 if not self.server.db.delete_dns_rule_group(gid):
                     self._send_json(404, {"ok": False, "error": "group_not_found"}, headers)
                     return
-                ctx.reconcile_local_routing()
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return
@@ -3090,7 +3120,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     raw_domains=raw_doms,
                     domains=[str(x) for x in doms_arr] if doms_arr else None,
                 )
-                ctx.reconcile_local_routing()
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return
@@ -3104,14 +3134,14 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     disabled=bool(data.get("disabled", True)),
                     remove=bool(data.get("remove", False)),
                 )
-                ctx.reconcile_local_routing()
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return
 
             if action == "reset_defaults":
                 self.server.db.ensure_default_dns_rules(state_dir=ctx.state_dir, restore_defaults=True)
-                ctx.reconcile_local_routing()
+                ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
                 return

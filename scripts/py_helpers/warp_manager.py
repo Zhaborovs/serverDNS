@@ -562,14 +562,25 @@ def _is_ip_literal(val: str) -> bool:
         return False
 
 
+def _format_sniproxy_domain_rules(domains: list[str], target: str) -> str:
+    """
+    Format battle-tested `dlundquist/sniproxy` exact + dot-boundary subdomain rules
+    without parentheses or `|` tokens (matching `templates/sniproxy.conf.tpl` lines 32-33).
+    """
+    lines: list[str] = []
+    for dom in domains:
+        esc = re.escape(dom)
+        lines.append(f"    ^{esc}$ {target}")
+        lines.append(f"    .*\\.{esc}$ {target}")
+    return "\n".join(lines)
+
+
 def render_sniproxy_warp_conf(wg_domains: list[str], dns_servers: list[str] | None = None) -> str:
     """Render `sniproxy-warp.conf` listening on `10.200.99.2:14443` inside `netns combain-warp`."""
     resolvers = [d for d in (dns_servers or ["1.1.1.1", "1.0.0.1"]) if _is_ip_literal(d)] or ["1.1.1.1", "8.8.8.8"]
     ns_lines = "\n".join(f"    nameserver {ip}" for ip in resolvers[:3])
     if wg_domains:
-        rule_lines = "\n".join(
-            f"    (^|\\.){re.escape(dom)}$ *:443" for dom in wg_domains
-        )
+        rule_lines = _format_sniproxy_domain_rules(wg_domains, "*:443")
     else:
         rule_lines = "    # Нет активных доменов в режиме Байпас WG"
 
@@ -648,17 +659,38 @@ def _save_local_wg_state(state_dir: Path, state_obj: dict[str, Any]) -> None:
 
 
 def _probe_netns_trace_linux(timeout_sec: float = 6.0) -> tuple[bool, dict[str, str], str]:
-    """Execute `https://www.cloudflare.com/cdn-cgi/trace` inside `ip netns combain-warp`."""
+    """
+    Execute Cloudflare `/cdn-cgi/trace` inside `ip netns combain-warp`.
+    First probes `1.1.1.1:443` directly with TLS SNI `one.one.one.one` (immune to any DNS / resolv.conf glitch),
+    then falls back to `https://www.cloudflare.com/cdn-cgi/trace`.
+    """
     py_snippet = (
-        "import urllib.request; "
-        f"r = urllib.request.urlopen('{CF_TRACE_URL}', timeout={timeout_sec}); "
-        "print(r.read().decode('utf-8', 'ignore'))"
+        "import socket, ssl, urllib.request\n"
+        f"t = {timeout_sec}\n"
+        "body = ''\n"
+        "try:\n"
+        "    ctx = ssl.create_default_context()\n"
+        "    with socket.create_connection(('1.1.1.1', 443), timeout=t) as raw:\n"
+        "        with ctx.wrap_socket(raw, server_hostname='one.one.one.one') as tls:\n"
+        "            tls.settimeout(t)\n"
+        "            tls.sendall(b'GET /cdn-cgi/trace HTTP/1.1\\r\\nHost: one.one.one.one\\r\\nUser-Agent: curl/8.5\\r\\nConnection: close\\r\\n\\r\\n')\n"
+        "            chunks = []\n"
+        "            while True:\n"
+        "                b = tls.recv(4096)\n"
+        "                if not b: break\n"
+        "                chunks.append(b)\n"
+        "            resp = b''.join(chunks).decode('utf-8', 'ignore')\n"
+        "            body = resp.split('\\r\\n\\r\\n', 1)[-1] if '\\r\\n\\r\\n' in resp else resp\n"
+        "except Exception:\n"
+        f"    r = urllib.request.urlopen('{CF_TRACE_URL}', timeout=t)\n"
+        "    body = r.read().decode('utf-8', 'ignore')\n"
+        "print(body)\n"
     )
     proc = subprocess.run(
         ["ip", "netns", "exec", WARP_NETNS_NAME, sys.executable, "-c", py_snippet],
         capture_output=True,
         text=True,
-        timeout=timeout_sec + 3.0,
+        timeout=timeout_sec + 4.0,
         check=False,
     )
     if proc.returncode != 0:
@@ -671,7 +703,7 @@ def _probe_netns_trace_linux(timeout_sec: float = 6.0) -> tuple[bool, dict[str, 
 
 
 def _bring_up_netns_linux(state_dir: Path, profile: dict[str, Any], endpoint_override: str = "") -> None:
-    """Create/refresh `ip netns combain-warp`, birth-netns `wg-warp` (`mtu 1280`), `/30` veth, and systemd unit."""
+    """Create/refresh `ip netns combain-warp`, `/etc/netns/combain-warp/resolv.conf`, birth-netns `wg-warp` (`mtu 1280`), `/30` veth, and systemd unit."""
     warp_dir = state_dir / "warp"
     warp_dir.mkdir(parents=True, exist_ok=True)
     setconf_path = warp_dir / "wg-warp-setconf.conf"
@@ -682,6 +714,15 @@ def _bring_up_netns_linux(state_dir: Path, profile: dict[str, Any], endpoint_ove
             render_sniproxy_warp_conf([], profile.get("dns")),
             encoding="utf-8",
         )
+
+    # Ensure `ip netns exec combain-warp` does NOT inherit Ubuntu 24.04's `127.0.0.53` loopback stub!
+    netns_etc_dir = Path(f"/etc/netns/{WARP_NETNS_NAME}")
+    netns_etc_dir.mkdir(parents=True, exist_ok=True)
+    ns_ips = [d for d in (profile.get("dns") or ["1.1.1.1", "1.0.0.1"]) if _is_ip_literal(str(d))] or ["1.1.1.1", "8.8.8.8"]
+    (netns_etc_dir / "resolv.conf").write_text(
+        "\n".join(f"nameserver {ip}" for ip in ns_ips[:3]) + "\n",
+        encoding="utf-8",
+    )
 
     mtu = int(profile.get("mtu") or SAFE_WG_MTU)
     addr_v4 = str(profile["address_v4"])
@@ -696,8 +737,11 @@ def _bring_up_netns_linux(state_dir: Path, profile: dict[str, Any], endpoint_ove
         f"    ip -n {WARP_NETNS_NAME} link del {WARP_IFACE_NAME} 2>/dev/null || true\n"
         f"    ip link del {WARP_IFACE_NAME} 2>/dev/null || true\n"
         f"    ip netns del {WARP_NETNS_NAME} 2>/dev/null || true\n"
+        f"    rm -rf /etc/netns/{WARP_NETNS_NAME} 2>/dev/null || true\n"
         "    exit 0\n"
         "fi\n"
+        f"mkdir -p /etc/netns/{WARP_NETNS_NAME}\n"
+        f"printf 'nameserver 1.1.1.1\\nnameserver 1.0.0.1\\nnameserver 8.8.8.8\\n' > /etc/netns/{WARP_NETNS_NAME}/resolv.conf\n"
         f"ip netns add {WARP_NETNS_NAME} 2>/dev/null || true\n"
         f"ip -n {WARP_NETNS_NAME} link set lo up\n"
         f"ip -n {WARP_NETNS_NAME} link del {WARP_IFACE_NAME} 2>/dev/null || true\n"
@@ -938,6 +982,15 @@ def check_wg_tunnel_health(
     if prober is None:
         return cur, False
 
+    if _is_linux_root_runtime():
+        netns_etc_dir = Path(f"/etc/netns/{WARP_NETNS_NAME}")
+        if not (netns_etc_dir / "resolv.conf").is_file():
+            netns_etc_dir.mkdir(parents=True, exist_ok=True)
+            (netns_etc_dir / "resolv.conf").write_text(
+                "nameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 8.8.8.8\n",
+                encoding="utf-8",
+            )
+
     ok, trace_info, err_msg = prober()
     profile_path = state_dir / "warp" / "wg_tunnel.json"
     profile: dict[str, Any] = {}
@@ -1082,16 +1135,12 @@ def render_main_sniproxy_conf(
 
     if wg_domains:
         # Strictly NO proxy_protocol between main sniproxy and sniproxy-warp!
-        warp_rules = "\n".join(
-            f"    (^|\\.){re.escape(dom)}$ {SNIPROXY_WARP_LISTEN}" for dom in wg_domains
-        )
+        warp_rules = _format_sniproxy_domain_rules(wg_domains, SNIPROXY_WARP_LISTEN)
     else:
         warp_rules = "    # Направления в режиме «Байпас WG» на этой ноде не активны"
 
     if proxy_domains:
-        geo_rules = "\n".join(
-            f"    (^|\\.){re.escape(dom)}$ {geo_upstream}" for dom in proxy_domains
-        )
+        geo_rules = _format_sniproxy_domain_rules(proxy_domains, geo_upstream)
     else:
         geo_rules = "    # Направления в режиме «Прокси-адрес» пусты"
 
@@ -1117,8 +1166,19 @@ def render_main_sniproxy_conf(
     return rendered
 
 
-def _reload_sniproxy_graceful(unit_name: str, conf_path: Path) -> bool:
-    """Validate `sniproxy -c <conf> -t` if binary exists, then send graceful `SIGHUP` (or start service)."""
+def _reload_sniproxy_unit(
+    unit_name: str,
+    conf_path: Path,
+    *,
+    config_changed: bool = True,
+    defer_restart: bool = False,
+) -> bool:
+    """
+    Validate `sniproxy -c <conf> -t` if binary exists, then restart `unit_name` when config changed or inactive.
+    Note: upstream `dlundquist/sniproxy` (Ubuntu 24.04) does NOT reload config on `SIGHUP`!
+    When `defer_restart=True` (invoked inside an HTTP response riding over main `:443` `sniproxy`),
+    the restart is detached by 0.35s so the Web Admin HTTP 200 JSON response finishes cleanly first.
+    """
     sniproxy_bin = shutil.which("sniproxy")
     if sniproxy_bin and os.path.isfile(sniproxy_bin):
         chk = subprocess.run([sniproxy_bin, "-c", str(conf_path), "-t"], capture_output=True, timeout=5, check=False)
@@ -1131,24 +1191,18 @@ def _reload_sniproxy_graceful(unit_name: str, conf_path: Path) -> bool:
     is_act = subprocess.run(
         ["systemctl", "is-active", "--quiet", unit_name], capture_output=True, timeout=5, check=False
     )
-    if is_act.returncode == 0:
-        pid_res = subprocess.run(
-            ["systemctl", "show", "-p", "MainPID", "--value", unit_name],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+    if is_act.returncode == 0 and not config_changed:
+        return True
+
+    if defer_restart and is_act.returncode == 0:
+        subprocess.Popen(
+            ["bash", "-c", f"sleep 0.35 && systemctl restart {unit_name}"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        try:
-            mpid = int((pid_res.stdout or "0").strip())
-        except ValueError:
-            mpid = 0
-        if mpid > 1:
-            try:
-                os.kill(mpid, signal.SIGHUP)
-                return True
-            except OSError:
-                pass
+        return True
+
     subprocess.run(["systemctl", "restart", unit_name], capture_output=True, timeout=10, check=False)
     return True
 
@@ -1162,12 +1216,13 @@ def reconcile_local_dns_routing(
     agh_config_path: Path | None = None,
     agh_api_base_url: str = "http://127.0.0.1:3000",
     sniproxy_conf_path: Path | None = None,
+    defer_main_sniproxy_restart: bool = False,
 ) -> dict[str, Any]:
     """
     Atomically compile & apply 3-way DNS routing rules for `local_node_id` to:
       1. `sniproxy-warp.conf` (inside `netns combain-warp` on `10.200.99.2:14443`)
       2. AdGuard Home (`POST 127.0.0.1:3000/control/filtering/set_rules` live in <10 ms, or YAML fallback)
-      3. Main `/etc/sniproxy.conf` (graceful `SIGHUP` reload after `-t` syntax check)
+      3. Main `/etc/sniproxy.conf` (validated with `-t` and restarted cleanly if changed)
     Safe to invoke on Windows/macOS test harnesses without root (updates provided temp config paths / mock HTTP API).
     """
     proj_root = project_root or REPO_ROOT
@@ -1208,11 +1263,18 @@ def reconcile_local_dns_routing(
             except Exception:
                 pass
         sni_warp_path = warp_dir / "sniproxy-warp.conf"
+        prev_warp_txt = sni_warp_path.read_text(encoding="utf-8", errors="ignore") if sni_warp_path.is_file() else ""
+        new_warp_txt = render_sniproxy_warp_conf(wg_domains, profile_dns)
         sni_warp_tmp = warp_dir / "sniproxy-warp.conf.tmp"
-        sni_warp_tmp.write_text(render_sniproxy_warp_conf(wg_domains, profile_dns), encoding="utf-8")
+        sni_warp_tmp.write_text(new_warp_txt, encoding="utf-8")
         os.replace(sni_warp_tmp, sni_warp_path)
         if wg_active and _is_linux_root_runtime():
-            _reload_sniproxy_graceful("combain-sniproxy-warp.service", sni_warp_path)
+            _reload_sniproxy_unit(
+                "combain-sniproxy-warp.service",
+                sni_warp_path,
+                config_changed=(new_warp_txt != prev_warp_txt),
+                defer_restart=False,
+            )
 
         # 2. Push AdGuard Home DNS rewrite rules (live HTTP API first, YAML fallback if :3000 is cold)
         agh_applied_mode = "skipped"
@@ -1251,12 +1313,13 @@ def reconcile_local_dns_routing(
                 except Exception:
                     agh_applied_mode = "yaml_error"
 
-        # 3. Render & graceful-reload main /etc/sniproxy.conf
+        # 3. Render & reload main /etc/sniproxy.conf
         sni_applied = False
         eff_sni_path = sniproxy_conf_path if sniproxy_conf_path is not None else (
             Path("/etc/sniproxy.conf") if _is_linux_root_runtime() else None
         )
         if eff_sni_path is not None and base_domain and tpl_path.is_file():
+            prev_main_txt = eff_sni_path.read_text(encoding="utf-8", errors="ignore") if eff_sni_path.is_file() else ""
             use_pp = env_map.get("SNIPROXY_PP_ACTIVE", "1") != "0"
             geo_upstream = _resolve_cascade_upstream(state_dir, role)
             rendered_main = render_main_sniproxy_conf(
@@ -1279,6 +1342,7 @@ def reconcile_local_dns_routing(
             eff_sni_path.parent.mkdir(parents=True, exist_ok=True)
             cand_tmp = eff_sni_path.with_suffix(".conf.reconcile_tmp")
             cand_tmp.write_text(rendered_main, encoding="utf-8")
+            final_main_txt = rendered_main
             sniproxy_bin = shutil.which("sniproxy")
             if sniproxy_bin and os.path.isfile(sniproxy_bin) and use_pp:
                 chk_pp = subprocess.run([sniproxy_bin, "-c", str(cand_tmp), "-t"], capture_output=True, timeout=5, check=False)
@@ -1301,8 +1365,14 @@ def reconcile_local_dns_routing(
                         proxy_domains=proxy_domains,
                     )
                     cand_tmp.write_text(rendered_plain, encoding="utf-8")
+                    final_main_txt = rendered_plain
             os.replace(cand_tmp, eff_sni_path)
-            sni_applied = _reload_sniproxy_graceful("sniproxy.service", eff_sni_path)
+            sni_applied = _reload_sniproxy_unit(
+                "sniproxy.service",
+                eff_sni_path,
+                config_changed=(final_main_txt != prev_main_txt),
+                defer_restart=defer_main_sniproxy_restart,
+            )
 
         return {
             "wg_active": wg_active,
