@@ -54,8 +54,11 @@ mod_service_update_local() {
         [[ -n "$cc" ]] && state_set "SERVER_COUNTRY" "$cc"
     fi
 
-    # 4. Переприменяем Nginx конфиг
-    if declare -f _render_nginx_conf >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
+    # 4. Переприменяем Nginx конфиг и автовосстанавливаем контейнер combain-nginx, если он остановлен
+    if declare -f mod_ssl_nginx_ensure_running >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
+        log_info "Обновление и проверка контейнера combain-nginx..."
+        mod_ssl_nginx_ensure_running || true
+    elif declare -f _render_nginx_conf >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
         log_info "Обновление конфигурации Nginx..."
         _render_nginx_conf
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^combain-nginx$'; then
@@ -159,13 +162,13 @@ mod_service_health_status() {
         printf "   %-22s : %s\n" "$svc" "$st"
     done
     echo ""
-    echo " Docker-контейнеры:"
+    echo " Docker-контейнеры (включая остановленные):"
     if command -v docker >/dev/null 2>&1; then
-        docker ps --format "   {{.Names}}\t{{.Status}}" 2>/dev/null | grep -E 'combain-' || echo "   (нет запущенных контейнеров combain-*)"
+        docker ps -a --format "   {{.Names}}\t{{.Status}}" 2>/dev/null | grep -E 'combain-' || echo "   (нет созданных контейнеров combain-*)"
     fi
     echo ""
-    echo " Открытые внешние TCP-порты (443 / 853):"
-    ss -tln 2>/dev/null | grep -E ':(443|853)[[:space:]]' | sed 's/^/   /' || true
+    echo " Прослушиваемые TCP-порты (80 / 443 / 853 / 8446 / 22777):"
+    ss -tln 2>/dev/null | grep -E ':(80|443|853|8446|22777)[[:space:]]' | sed 's/^/   /' || true
     echo -e "${CYAN}====================================================================${NC}"
 }
 

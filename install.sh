@@ -61,6 +61,11 @@ install_base_dependencies() {
         systemctl enable --now docker
     else
         log_ok "Docker уже установлен: $(docker --version)"
+        systemctl enable --now docker >/dev/null 2>&1 || true
+        if ! docker compose version &>/dev/null; then
+            log_info "Плагин 'docker compose' отсутствует (возможно установлен пакет docker.io) — доустанавливаем Compose v2..."
+            apt-get install -y docker-compose-v2 2>/dev/null || apt-get install -y docker-compose-plugin 2>/dev/null || true
+        fi
     fi
 }
 

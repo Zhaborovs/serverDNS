@@ -171,8 +171,10 @@ _mesh_install_systemd() {
     systemctl restart combain-mesh.service
     log_ok "Сервис combain-mesh.service установлен и активен (порт 127.0.0.1:${MESH_API_PORT})."
 
-    # Обновляем конфигурацию Nginx для маршрутов /api/v1/client/*, /go, /${USERS_ADMIN_PATH}/, /u/, /u-json/
-    if declare -f _render_nginx_conf >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
+    # Обновляем конфигурацию Nginx и автоматически поднимаем combain-nginx, если он был остановлен
+    if declare -f mod_ssl_nginx_ensure_running >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
+        mod_ssl_nginx_ensure_running || true
+    elif declare -f _render_nginx_conf >/dev/null 2>&1 && [[ -n "${BASE_DOMAIN:-}" ]]; then
         _render_nginx_conf
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^combain-nginx$'; then
             docker exec combain-nginx nginx -s reload >/dev/null 2>&1 || docker restart combain-nginx >/dev/null 2>&1 || true

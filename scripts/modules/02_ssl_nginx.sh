@@ -413,6 +413,77 @@ _issue_ssl_certificate() {
     log_ok "SSL-сертификат успешно получен!"
 }
 
+# Гарантирует наличие ассетов, валидный конфиг и запущенный контейнер combain-nginx (самовосстановление при comb update)
+mod_ssl_nginx_ensure_running() {
+    state_ensure_runtime_defaults
+    if [[ -z "${BASE_DOMAIN:-}" ]]; then
+        return 0
+    fi
+
+    local nginx_dir="${STATE_DIR}/nginx"
+    mkdir -p "${nginx_dir}/conf.d" "${nginx_dir}/decoy/chunks" "${nginx_dir}/decoy/cats" /var/www/certbot
+    if [[ ! -f "${nginx_dir}/decoy/index.html" && -d "${PROJECT_ROOT}/web/decoy_game" ]]; then
+        cp -a "${PROJECT_ROOT}/web/decoy_game/." "${nginx_dir}/decoy/"
+    fi
+    [[ -f "${nginx_dir}/decoy/cats/manifest.json" ]] || printf '[]\n' > "${nginx_dir}/decoy/cats/manifest.json"
+    _generate_noise_chunks
+    _render_nginx_conf
+    if [[ ! -f "${STATE_DIR}/docker-compose.yml" ]]; then
+        _render_docker_compose
+    fi
+
+    local cert_live="/etc/letsencrypt/live/${BASE_DOMAIN}/fullchain.pem"
+    if [[ ! -f "$cert_live" ]]; then
+        log_warn "SSL-сертификат ${cert_live} не найден — запуск combain-nginx отложен до выпуска сертификата."
+        return 1
+    fi
+
+    if declare -f ensure_docker_compose_ready >/dev/null 2>&1; then
+        ensure_docker_compose_ready || return 1
+    fi
+
+    local running_status=""
+    running_status="$(docker inspect -f '{{.State.Running}}:{{.State.Restarting}}' combain-nginx 2>/dev/null || echo 'missing')"
+
+    if [[ "$running_status" == "true:false" ]]; then
+        local test_out=""
+        if test_out="$(docker exec combain-nginx nginx -t 2>&1)"; then
+            docker exec combain-nginx nginx -s reload >/dev/null 2>&1 || docker restart combain-nginx >/dev/null 2>&1 || true
+            log_ok "Контейнер combain-nginx активен, конфигурация перезагружена."
+            return 0
+        else
+            log_warn "Проверка nginx -t выявила ошибку конфигурации:\n${test_out}"
+            return 1
+        fi
+    fi
+
+    log_info "Контейнер combain-nginx не активен (статус: ${running_status}) — выполняю автозапуск..."
+    _render_docker_compose
+
+    # Если хостовый apache2 или системный nginx случайно занимает 80 порт в образе VPS — останавливаем конфликт
+    for conflict_svc in apache2 nginx; do
+        if systemctl is-active --quiet "$conflict_svc" 2>/dev/null; then
+            log_warn "Обнаружен конфликтующий хостовый сервис ${conflict_svc} на порту 80 — останавливаю его..."
+            systemctl disable --now "$conflict_svc" >/dev/null 2>&1 || true
+        fi
+    done
+
+    docker compose --env-file "$STATE_FILE" -f "${STATE_DIR}/docker-compose.yml" up -d nginx
+    sleep 2
+
+    running_status="$(docker inspect -f '{{.State.Running}}:{{.State.Restarting}}' combain-nginx 2>/dev/null || echo 'missing')"
+    if [[ "$running_status" == "true:false" ]]; then
+        log_ok "Контейнер combain-nginx успешно запущен и слушает порты 80 и 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT:-8443}/:${NGINX_INTERNAL_PP_PORT:-8446}!"
+        return 0
+    fi
+
+    log_err "Контейнер combain-nginx не смог удержаться в работе (статус: ${running_status})! Последние логи:"
+    docker logs --tail 30 combain-nginx 2>&1 || true
+    echo "Занятые порты 80 / 8443-8447 на хосте:"
+    ss -tlnp 2>/dev/null | grep -E ':(80|8443|8445|8446|8447)[[:space:]]' || true
+    return 1
+}
+
 mod_ssl_nginx_update_decoy() {
     log_step "Обновление сайта-заглушки, эндпоинтов SpeedTest и пака видео-котиков"
     state_load_silent
@@ -421,10 +492,7 @@ mod_ssl_nginx_update_decoy() {
     cp -a "${PROJECT_ROOT}/web/decoy_game/." "${nginx_dir}/decoy/"
     _generate_noise_chunks
     _prepare_cat_videos
-    _render_nginx_conf
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^combain-nginx$'; then
-        docker exec combain-nginx nginx -s reload >/dev/null 2>&1 || docker restart combain-nginx >/dev/null
-    fi
+    mod_ssl_nginx_ensure_running || true
     log_ok "Сайт-заглушка и медиапак обновлены!"
 }
 
@@ -444,8 +512,8 @@ mod_ssl_nginx_setup() {
     _render_nginx_conf
     _render_docker_compose
 
-    log_info "Запуск контейнера combain-nginx..."
-    docker compose --env-file "$STATE_FILE" -f "${STATE_DIR}/docker-compose.yml" up -d nginx
+    log_info "Запуск и проверка контейнера combain-nginx..."
+    mod_ssl_nginx_ensure_running
     log_ok "Модуль 02 завершен: сайт-заглушка и прокси Nginx работают на 127.0.0.1:${NGINX_INTERNAL_HTTPS_PORT}."
 }
 

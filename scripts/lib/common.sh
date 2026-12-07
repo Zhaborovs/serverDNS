@@ -126,3 +126,25 @@ detect_server_country() {
     done
     return 0
 }
+
+# Самовосстановление демона Docker и плагина `docker compose` (напр. после docker.io от сторонних клиентов)
+ensure_docker_compose_ready() {
+    if ! command -v docker &>/dev/null; then
+        log_warn "Docker не установлен на этом сервере. Запустите bash /opt/server-combain/install.sh."
+        return 1
+    fi
+    systemctl start docker >/dev/null 2>&1 || true
+    if docker compose version >/dev/null 2>&1; then
+        return 0
+    fi
+    log_info "Плагин 'docker compose' не найден — автоматическая доустановка Compose v2..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y >/dev/null 2>&1 || true
+    apt-get install -y docker-compose-v2 >/dev/null 2>&1 || apt-get install -y docker-compose-plugin >/dev/null 2>&1 || true
+    if docker compose version >/dev/null 2>&1; then
+        log_ok "Плагин 'docker compose' успешно установлен."
+        return 0
+    fi
+    log_err "Не удалось установить 'docker compose'. Выполните: apt-get install -y docker-compose-v2"
+    return 1
+}
