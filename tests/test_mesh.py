@@ -225,6 +225,8 @@ class TestCombainMesh(unittest.TestCase):
                 "devices_applied": 0,
                 "external_dns_applied": 0,
                 "cluster_settings_applied": 0,
+                "dns_rule_groups_applied": 0,
+                "dns_node_modes_applied": 0,
             },
         )
 
@@ -1744,6 +1746,406 @@ class TestCombainMesh(unittest.TestCase):
                 srv_old.stop()
             old_db.close()
             new_db.close()
+
+    # ------------------------------------------------------------------
+    # 8. 3-Mode DNS Rule Groups, WG/WARP Bypass, Live AdGuard/SNIProxy
+    #    Reconcile, Fail-Open Watchdog & 1-Click Single-Use Admin SSO Jump
+    # ------------------------------------------------------------------
+
+    def test_dns_rules_three_modes_wg_bypass_live_reconcile_and_admin_sso_jump(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.parse
+        from scripts.mesh.api_server import create_admin_sso_ticket
+        from scripts.py_helpers.warp_manager import check_wg_tunnel_health, parse_custom_wg_conf
+
+        # 1. Verify safe custom WireGuard .conf parser (strips PostUp, clamps MTU=1280, blocks loops)
+        k_priv = base64.b64encode(b"\x11" * 32).decode("ascii")
+        k_pub = base64.b64encode(b"\x22" * 32).decode("ascii")
+        safe_parsed = parse_custom_wg_conf(
+            f"[Interface]\n"
+            f"PrivateKey = {k_priv}\n"
+            f"Address = 10.66.66.2/32, fd42:42:42::2/128\n"
+            f"DNS = 1.1.1.1, 9.9.9.9\n"
+            f"MTU = 1420\n"
+            f"PostUp = rm -rf /tmp/evil\n"
+            f"[Peer]\n"
+            f"PublicKey = {k_pub}\n"
+            f"Endpoint = 199.242.187.5:51820\n",
+            own_ips={"80.66.75.131"},
+        )
+        self.assertEqual(safe_parsed["mtu"], 1280)
+        self.assertEqual(safe_parsed["address_v4"], "10.66.66.2/32")
+        self.assertEqual(safe_parsed["endpoint"], "199.242.187.5:51820")
+
+        for bad_ep in ("127.0.0.1:51820", "10.99.0.2:51829", "80.66.75.131:51820", "localhost:51820"):
+            with self.assertRaises(ValueError):
+                parse_custom_wg_conf(
+                    f"[Interface]\nPrivateKey = {k_priv}\nAddress = 10.66.66.2/32\n"
+                    f"[Peer]\nPublicKey = {k_pub}\nEndpoint = {bad_ep}\n",
+                    own_ips={"80.66.75.131"},
+                )
+
+        # 2. Spin up mock AdGuard Home HTTP control API (:3000 equivalent) to verify live zero-downtime push
+        agh_state: dict = {"user_rules": ["||manual.keep.test^"]}
+
+        class _MockAghHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/control/filtering/status":
+                    raw = json.dumps({"enabled": True, "user_rules": agh_state["user_rules"]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path == "/control/filtering/set_rules":
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    data = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    agh_state["user_rules"] = list(data.get("rules") or [])
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"OK")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        agh_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockAghHandler)
+        agh_thread = threading.Thread(target=agh_srv.serve_forever, daemon=True)
+        agh_thread.start()
+        agh_url = f"http://127.0.0.1:{agh_srv.server_address[1]}"
+
+        # 3. Prepare 2 cluster nodes: USA (with legacy custom/excluded files) and GERMAN
+        usa_dir = self.tmpdir / "usa_state"
+        de_dir = self.tmpdir / "de_state"
+        usa_dir.mkdir(parents=True, exist_ok=True)
+        de_dir.mkdir(parents=True, exist_ok=True)
+
+        (usa_dir / "state.env").write_text(
+            'BASE_DOMAIN="usa.example.net"\nSERVER_IP="80.66.75.131"\nAGH_USER="dnsadmin"\nAGH_PASS="secret"\n',
+            encoding="utf-8",
+        )
+        (usa_dir / "custom_geo_domains.list").write_text("cursor.com\n", encoding="utf-8")
+        (usa_dir / "excluded_geo_domains.list").write_text("2ip.ru\n", encoding="utf-8")
+        (de_dir / "state.env").write_text(
+            'BASE_DOMAIN="german.example.net"\nSERVER_IP="199.242.187.5"\n',
+            encoding="utf-8",
+        )
+
+        usa_sni_conf = usa_dir / "sniproxy.conf"
+        de_sni_conf = de_dir / "sniproxy.conf"
+        trace_healthy = {"ok": True, "ip": "104.28.201.99", "loc": "US", "warp": "on"}
+
+        def _mock_warp_api(url: str, *, method: str = "GET", payload=None, bearer_token: str = ""):
+            if method == "POST" and url.endswith("/reg"):
+                return {
+                    "id": "reg-usa-001",
+                    "token": "tok-usa-secret",
+                    "account": {"warp_plus": False},
+                    "config": {
+                        "interface": {"addresses": {"v4": "172.16.0.2"}},
+                        "peers": [{"public_key": k_pub, "endpoint": {"v4": "162.159.192.1:2408"}}],
+                    },
+                }
+            if method == "PUT" and url.endswith("/account"):
+                return {"warp_plus": True}
+            return {
+                "id": "reg-usa-001",
+                "account": {"warp_plus": True},
+                "config": {"interface": {"addresses": {"v4": "172.16.0.2"}}},
+            }
+
+        def _mock_trace_prober():
+            if trace_healthy["ok"]:
+                return True, {"ip": trace_healthy["ip"], "loc": trace_healthy["loc"], "warp": trace_healthy["warp"]}, ""
+            return False, {}, "handshake timeout"
+
+        def _noop_netns_applier(_sdir: Path, _prof: dict, _ep: str) -> None:
+            pass
+
+        db_usa = MeshDB(usa_dir / "mesh.db")
+        db_de = MeshDB(de_dir / "mesh.db")
+        srv_usa = MeshAPIServer(
+            db_usa,
+            "node-usa",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=usa_dir,
+            users_admin_path="adm-usa-secret",
+            admin_username="admin",
+            admin_password="UsaPassword123!",
+            admin_fail_delay_sec=0.0,
+            agh_api_base_url=agh_url,
+            sniproxy_conf_path=usa_sni_conf,
+            warp_http_requester=_mock_warp_api,
+            warp_trace_prober=_mock_trace_prober,
+            warp_netns_applier=_noop_netns_applier,
+        )
+        srv_de = MeshAPIServer(
+            db_de,
+            "node-de",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=de_dir,
+            users_admin_path="adm-de-different",
+            admin_username="admin",
+            admin_password="GermanDifferentPassword999!",
+            admin_fail_delay_sec=0.0,
+            agh_api_base_url="",
+            sniproxy_conf_path=de_sni_conf,
+        )
+        srv_usa.start()
+        srv_de.start()
+        try:
+            usa_adm = f"http://127.0.0.1:{srv_usa.actual_port}/adm-usa-secret"
+            de_adm = f"http://127.0.0.1:{srv_de.actual_port}/adm-de-different"
+
+            db_usa.upsert_node(
+                node_id="node-usa",
+                name="USA",
+                role="exit",
+                country_code="US",
+                country_locked=1,
+                public_ip="80.66.75.131",
+                base_domain="usa.example.net",
+                dns_domain="dns.usa.example.net",
+                admin_path="adm-usa-secret",
+            )
+            db_de.upsert_node(
+                node_id="node-de",
+                name="GERMAN",
+                role="exit",
+                country_code="DE",
+                country_locked=1,
+                public_ip="199.242.187.5",
+                base_domain="german.example.net",
+                dns_domain="dns.german.example.net",
+                admin_path="adm-de-different",
+            )
+            db_usa.merge_delta(db_de.export_delta(0))
+            db_de.merge_delta(db_usa.export_delta(0))
+            client_user = db_usa.create_user(username="ivan", access_code="k7m9-p4x2-v8n3")
+
+            # Login to USA Web Admin
+            st_l, hdr_l, raw_l = _http_request(
+                f"{usa_adm}/api/login",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"username": "admin", "password": "UsaPassword123!"}).encode(),
+            )
+            self.assertEqual(st_l, 200)
+            usa_cookie = hdr_l.get("Set-Cookie", "").split(";", 1)[0]
+            usa_csrf = json.loads(raw_l)["csrf_token"]
+            usa_hdrs = {"Content-Type": "application/json", "Cookie": usa_cookie, "X-CSRF-Token": usa_csrf}
+
+            # Verify /api/overview contract: 11 builtin groups + migrated custom_user group, 2ip.ru in disabled_domains,
+            # can_jump=True on GERMAN, and ZERO admin_path leak!
+            st_ov, _, raw_ov = _http_request(f"{usa_adm}/api/overview", headers={"Cookie": usa_cookie})
+            self.assertEqual(st_ov, 200)
+            ov = json.loads(raw_ov)
+            self.assertNotIn(b"adm-de-different", raw_ov)
+            nodes_by_id = {n["node_id"]: n for n in ov["nodes"]}
+            self.assertFalse(nodes_by_id["node-usa"]["can_jump"])
+            self.assertTrue(nodes_by_id["node-de"]["can_jump"])
+
+            groups_by_id = {g["group_id"]: g for g in ov["dns_rules"]["groups"]}
+            self.assertIn("google_gemini", groups_by_id)
+            self.assertIn("openai", groups_by_id)
+            self.assertIn("custom_user", groups_by_id)
+            self.assertIn("cursor.com", groups_by_id["custom_user"]["domains"])
+            self.assertIn("2ip.ru", groups_by_id["ip_checkers"]["disabled_domains"])
+
+            #Also verify client bootstrap NEVER leaks admin_path
+            _, _, raw_cboot = _http_request(
+                f"http://127.0.0.1:{srv_usa.actual_port}/api/v1/client/bootstrap",
+                headers={"X-Sub-Token": client_user["sub_token"]},
+            )
+            self.assertNotIn(b"adm-usa-secret", raw_cboot)
+            self.assertNotIn(b"adm-de-different", raw_cboot)
+
+            # 4. Switch Google Gemini -> wg (with auto_enable_warp=True) and ip_checkers -> direct on USA!
+            st_modes, _, raw_modes = _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps(
+                    {
+                        "action": "set_local_modes",
+                        "auto_enable_warp": True,
+                        "modes": {
+                            "google_gemini": "wg",
+                            "openai": "proxy",
+                            "ip_checkers": "direct",
+                        },
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_modes, 200)
+            ov_after = json.loads(raw_modes)["overview"]
+            self.assertEqual(ov_after["wg_local"]["mode"], "warp_auto")
+            self.assertEqual(ov_after["wg_local"]["status"], "active")
+            self.assertEqual(ov_after["wg_local"]["exit_ip"], "104.28.201.99")
+
+            # Verify live AdGuard Home push via HTTP API preserved manual rule and rewrote Gemini+OpenAI, NOT ip_checkers!
+            self.assertIn("||manual.keep.test^", agh_state["user_rules"])
+            self.assertIn("||gemini.google.com^$dnsrewrite=NOERROR;A;80.66.75.131", agh_state["user_rules"])
+            self.assertIn("||chatgpt.com^$dnsrewrite=NOERROR;A;80.66.75.131", agh_state["user_rules"])
+            self.assertNotIn("||2ip.io^$dnsrewrite=NOERROR;A;80.66.75.131", agh_state["user_rules"])
+
+            # Verify sniproxy.conf routes Gemini to 10.200.99.2:14443 (NO proxy_protocol!), OpenAI to *:443,
+            # excludes 2ip.io, and has NO hardcoded .*google\.com$ catch-all!
+            sni_txt = usa_sni_conf.read_text(encoding="utf-8")
+            self.assertIn(r"(^|\.)gemini\.google\.com$ 10.200.99.2:14443", sni_txt)
+            self.assertNotIn("10.200.99.2:14443 proxy_protocol", sni_txt)
+            self.assertIn(r"(^|\.)chatgpt\.com$ *:443", sni_txt)
+            self.assertNotIn("2ip\\.io", sni_txt)
+            self.assertNotIn(".*google\\.com$", sni_txt)
+
+            # 5. Add custom group + test domain cleaning, duplicate rejection, and @@||sub^$dnsrewrite exception!
+            st_cg, _, raw_cg = _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps(
+                    {
+                        "action": "create_group",
+                        "name": "Dev Tools",
+                        "raw_domains": "https://*.Windsurf.com/download, example-parent.org, sub.example-parent.org",
+                        "local_mode": "proxy",
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_cg, 200)
+            new_gid = json.loads(raw_cg)["group_id"]
+
+            # Duplicate domain across groups (`chatgpt.com` already in `openai`) -> 400 invalid_dns_rule
+            st_dup_dom, _, _ = _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"action": "add_domains", "group_id": new_gid, "raw_domains": "chatgpt.com"}).encode(),
+            )
+            self.assertEqual(st_dup_dom, 400)
+
+            # Disable `sub.example-parent.org` inside `Dev Tools` while `example-parent.org` stays active ->
+            # AdGuard Home MUST receive `@@||sub.example-parent.org^$dnsrewrite` exception!
+            st_tog, _, _ = _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps(
+                    {
+                        "action": "toggle_domain",
+                        "group_id": new_gid,
+                        "domain": "sub.example-parent.org",
+                        "disabled": True,
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_tog, 200)
+            self.assertIn("@@||sub.example-parent.org^$dnsrewrite", agh_state["user_rules"])
+
+            # 6. Simulate WARP handshake failure -> watchdog Fail-Open switches Gemini to *:443 in sniproxy.conf!
+            trace_healthy["ok"] = False
+            st_chk, _, raw_chk = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"action": "check"}).encode(),
+            )
+            self.assertEqual(st_chk, 200)
+            self.assertEqual(json.loads(raw_chk)["wg_local"]["status"], "degraded")
+            sni_failopen = usa_sni_conf.read_text(encoding="utf-8")
+            self.assertIn(r"(^|\.)gemini\.google\.com$ *:443", sni_failopen)
+            self.assertNotIn("10.200.99.2:14443", sni_failopen)
+
+            # Restore WARP health -> Gemini routes back through 10.200.99.2:14443!
+            trace_healthy["ok"] = True
+            _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"action": "check"}).encode(),
+            )
+            self.assertIn(r"(^|\.)gemini\.google\.com$ 10.200.99.2:14443", usa_sni_conf.read_text(encoding="utf-8"))
+
+            # 7. Sync LWW delta to GERMAN: catalog (Dev Tools + windsurf.com) is shared,
+            # while GERMAN keeps its own independent toggle (`google_gemini == "proxy"`)!
+            db_de.merge_delta(db_usa.export_delta(0))
+            de_modes = db_de.get_node_dns_modes("node-de")
+            usa_modes_seen_on_de = db_de.get_node_dns_modes("node-usa")
+            self.assertEqual(de_modes["google_gemini"], "proxy")
+            self.assertEqual(usa_modes_seen_on_de["google_gemini"], "wg")
+            self.assertIn("windsurf.com", db_de.get_dns_rule_group(new_gid)["domains"])
+
+            # 8. 1-Click Admin SSO Jump from USA -> GERMAN (even though GERMAN has a different password & admin_path!)
+            st_jmp, _, raw_jmp = _http_request(
+                f"{usa_adm}/api/admin/jump-node",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"target_node_id": "node-de", "tab": "rules"}).encode(),
+            )
+            self.assertEqual(st_jmp, 200)
+            redir_url = json.loads(raw_jmp)["redirect_url"]
+            self.assertTrue(redir_url.startswith("https://german.example.net/adm-de-different/api/sso-consume?"))
+            sso_qs = urllib.parse.urlsplit(redir_url).query
+
+            # Wrong destination node (`USA` trying to consume ticket minted for `GERMAN`) -> 401!
+            st_wrong_dst, _, _ = _http_request(f"{usa_adm}/api/sso-consume?{sso_qs}")
+            self.assertEqual(st_wrong_dst, 401)
+
+            # Valid first consumption on GERMAN -> 200 CSP-nonced bounce page + SameSite=Strict session cookie!
+            st_sso_ok, hdr_sso, raw_sso = _http_request(
+                f"{de_adm}/api/sso-consume?{sso_qs}",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(st_sso_ok, 200)
+            de_cookie = hdr_sso.get("Set-Cookie", "")
+            self.assertTrue(de_cookie.startswith("__Host-combain_adm="))
+            self.assertIn("SameSite=Strict", de_cookie)
+            self.assertIn("script-src 'nonce-", hdr_sso.get("Content-Security-Policy", ""))
+            self.assertIn(b'window.location.replace("/adm-de-different/#rules")', raw_sso)
+
+            # Session cookie from SSO grants full access to GERMAN's /api/overview!
+            de_cookie_pair = de_cookie.split(";", 1)[0]
+            st_de_ov, _, raw_de_ov = _http_request(f"{de_adm}/api/overview", headers={"Cookie": de_cookie_pair})
+            self.assertEqual(st_de_ov, 200)
+            de_ov = json.loads(raw_de_ov)
+            self.assertEqual(de_ov["server"]["local_node_id"], "node-de")
+
+            # Replay of the exact same SSO ticket a 2nd time -> 401 sso_ticket_already_used!
+            st_replay, _, raw_replay = _http_request(f"{de_adm}/api/sso-consume?{sso_qs}")
+            self.assertEqual(st_replay, 401)
+            self.assertEqual(json.loads(raw_replay)["error"], "sso_ticket_already_used")
+
+            # Expired SSO ticket -> 401!
+            expired_tok = create_admin_sso_ticket(
+                TEST_SECRET,
+                src_node_id="node-usa",
+                dst_node_id="node-de",
+                admin_user="admin",
+                ttl_sec=5,
+                now_ts=int(time.time()) - 60,
+            )
+            st_exp, _, _ = _http_request(f"{de_adm}/api/sso-consume?ticket={expired_tok}&tab=rules")
+            self.assertEqual(st_exp, 401)
+        finally:
+            srv_usa.stop()
+            srv_de.stop()
+            agh_srv.shutdown()
+            agh_srv.server_close()
+            db_usa.close()
+            db_de.close()
 
 
 if __name__ == "__main__":

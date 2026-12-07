@@ -464,6 +464,7 @@ class MeshSyncEngine:
         request_timeout_sec: float = 5.0,
         xui_db_path: str | Path | None = DEFAULT_XUI_DB_PATH,
         wg_conf_path: str | Path | None = DEFAULT_WG_CONF_PATH,
+        state_dir: str | Path | None = None,
         xui_sync_callback: Callable[[list[dict[str, Any]]], None] | None = None,
         peer_url_resolver: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
@@ -476,6 +477,7 @@ class MeshSyncEngine:
         self.request_timeout_sec = float(request_timeout_sec)
         self.xui_db_path = xui_db_path
         self.wg_conf_path = wg_conf_path
+        self.state_dir = Path(state_dir) if state_dir is not None else None
         self.xui_sync_callback = xui_sync_callback
         self.peer_url_resolver = peer_url_resolver
 
@@ -485,6 +487,7 @@ class MeshSyncEngine:
         self._sync_lock = threading.Lock()
         # Track last successful sync timestamp per peer for incremental pull
         self._peer_since_ms: dict[str, int] = {}
+        self._last_wg_watchdog_mono: float = 0.0
 
     def resolve_peer_url(self, peer: dict[str, Any]) -> str:
         """Build base HTTP URL for a peer node over the WireGuard mesh."""
@@ -582,6 +585,11 @@ class MeshSyncEngine:
                 reconcile_wireguard_peers(self.db, self.local_node_id, wg_conf_path=self.wg_conf_path)
             if stats.get("users_applied", 0) > 0:
                 self._safe_sync_xui()
+            if (
+                stats.get("dns_rule_groups_applied", 0) > 0
+                or stats.get("dns_node_modes_applied", 0) > 0
+            ):
+                self._reconcile_local_dns_if_configured()
             return stats
         except Exception:
             # Fallback: if wg-mesh0 handshake isn't up yet (e.g. fresh invite join where old node
@@ -791,9 +799,55 @@ class MeshSyncEngine:
             t = threading.Thread(target=_safe_one_shot, daemon=True)
             t.start()
 
+    def _reconcile_local_dns_if_configured(self) -> None:
+        if self.state_dir is None:
+            return
+        try:
+            from ..py_helpers.warp_manager import reconcile_local_dns_routing
+
+            reconcile_local_dns_routing(
+                self.db,
+                self.state_dir,
+                local_node_id=self.local_node_id,
+            )
+        except Exception:
+            pass
+
+    def _run_wg_watchdog_if_due(self) -> None:
+        """Every 45s probe local WG/WARP tunnel health and auto-trigger Fail-Open or recovery reconcile."""
+        if self.state_dir is None:
+            return
+        now_mono = time.monotonic()
+        if now_mono - self._last_wg_watchdog_mono < 45.0:
+            return
+        self._last_wg_watchdog_mono = now_mono
+        try:
+            from ..py_helpers.warp_manager import check_wg_tunnel_health, reconcile_local_dns_routing
+
+            ln = self.db.get_node(self.local_node_id) if self.local_node_id else None
+            role = str((ln or {}).get("role") or "exit")
+            wg_st, transitioned = check_wg_tunnel_health(self.state_dir, role=role)
+            if self.local_node_id:
+                self.db.update_node_wg_telemetry(
+                    self.local_node_id,
+                    wg_mode=wg_st["mode"],
+                    wg_status=wg_st["status"],
+                    wg_exit_ip=wg_st["exit_ip"],
+                    wg_exit_country=wg_st["exit_country"],
+                )
+            if transitioned:
+                reconcile_local_dns_routing(
+                    self.db,
+                    self.state_dir,
+                    local_node_id=self.local_node_id,
+                )
+        except Exception:
+            pass
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                self._run_wg_watchdog_if_due()
                 self.sync_all_peers()
             except Exception:
                 pass

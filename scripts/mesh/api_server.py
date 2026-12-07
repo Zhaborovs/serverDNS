@@ -16,6 +16,7 @@ Endpoints:
       GET  /go
   - Web Admin (Session cookie `__Host-combain_adm` + `X-CSRF-Token` + CSP nonce):
       GET  /<USERS_ADMIN_PATH>/
+      GET  /<USERS_ADMIN_PATH>/api/sso-consume
       POST /<USERS_ADMIN_PATH>/api/login
       POST /<USERS_ADMIN_PATH>/api/logout
       GET  /<USERS_ADMIN_PATH>/api/session
@@ -25,6 +26,9 @@ Endpoints:
       POST /<USERS_ADMIN_PATH>/api/dns/node
       POST /<USERS_ADMIN_PATH>/api/dns/external
       POST /<USERS_ADMIN_PATH>/api/dns/settings
+      POST /<USERS_ADMIN_PATH>/api/dns/rules
+      POST /<USERS_ADMIN_PATH>/api/dns/wg-tunnel
+      POST /<USERS_ADMIN_PATH>/api/admin/jump-node
       POST /<USERS_ADMIN_PATH>/api/sync-now
 """
 
@@ -84,11 +88,20 @@ from .mesh_sync import (
     sign_mesh_request,
     verify_mesh_request,
 )
+from ..py_helpers.warp_manager import (
+    check_wg_tunnel_health,
+    disable_wg_tunnel,
+    enable_custom_wg_tunnel,
+    enable_warp_tunnel,
+    get_local_wg_state,
+    reconcile_local_dns_routing,
+)
 
 
 SCRAM_GS2_HEADER = "p=tls-server-end-point,,"
 SCRAM_SESSION_TTL_SEC = 60.0
 MOBILECONFIG_TICKET_TTL_SEC = 300
+ADMIN_SSO_TICKET_TTL_SEC = 30
 ADMIN_SESSION_TTL_SEC = 12 * 3600
 MAX_JSON_BODY_BYTES = 65_536
 MAX_MESH_SYNC_BODY_BYTES = 4 * 1024 * 1024
@@ -558,6 +571,105 @@ def verify_mobileconfig_ticket(mesh_secret: str, ticket: str) -> tuple[str, str]
         return (uid, nid) if uid else None
     except Exception:
         return None
+
+
+def _derive_admin_sso_key(mesh_secret: str) -> bytes:
+    return hmac.new(
+        mesh_secret.encode("utf-8"),
+        b"combain-admin-sso-v1",
+        hashlib.sha256,
+    ).digest()
+
+
+def create_admin_sso_ticket(
+    mesh_secret: str,
+    *,
+    src_node_id: str,
+    dst_node_id: str,
+    admin_user: str,
+    ttl_sec: int = ADMIN_SSO_TICKET_TTL_SEC,
+    now_ts: int | None = None,
+) -> str:
+    """Mint a 30-second single-use HMAC-SHA256 SSO ticket bound to `dst_node_id` and random `jti`."""
+    if not mesh_secret or not dst_node_id:
+        raise ValueError("mesh_secret and dst_node_id are required for SSO ticket")
+    iat = int(now_ts) if now_ts is not None else int(time.time())
+    claims = {
+        "v": 1,
+        "src": str(src_node_id or ""),
+        "dst": str(dst_node_id),
+        "usr": str(admin_user or "admin"),
+        "iat": iat,
+        "exp": iat + max(1, int(ttl_sec)),
+        "jti": secrets.token_hex(16),
+    }
+    b64 = to_base64url_nopad(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(_derive_admin_sso_key(mesh_secret), b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{b64}.{to_base64url_nopad(sig)}"
+
+
+def verify_admin_sso_ticket(
+    mesh_secret: str,
+    ticket: str,
+    *,
+    expected_dst_node_id: str,
+    now_ts: int | None = None,
+) -> tuple[str, str] | None:
+    """
+    Verify 30s HMAC-SHA256 admin SSO ticket (`dst == expected_dst_node_id`, `exp >= now`).
+    Returns `(admin_user, jti)` or `None`. Caller MUST burn `jti` atomically!
+    """
+    if not mesh_secret or not ticket or "." not in ticket or not expected_dst_node_id:
+        return None
+    b64, sig_part = ticket.strip().split(".", 1)
+    try:
+        actual_sig = from_base64url_nopad(sig_part)
+        expected_sig = hmac.new(
+            _derive_admin_sso_key(mesh_secret),
+            b64.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        claims = json.loads(from_base64url_nopad(b64).decode("utf-8"))
+        now_val = int(now_ts) if now_ts is not None else int(time.time())
+        if int(claims.get("v") or 0) != 1:
+            return None
+        if str(claims.get("dst") or "") != str(expected_dst_node_id):
+            return None
+        exp = int(claims.get("exp") or 0)
+        iat = int(claims.get("iat") or 0)
+        if exp < now_val or iat > now_val + 15:
+            return None
+        jti = str(claims.get("jti") or "").strip()
+        usr = str(claims.get("usr") or "admin").strip() or "admin"
+        if len(jti) < 16:
+            return None
+        return usr, jti
+    except Exception:
+        return None
+
+
+class _ConsumedSsoNonceStore:
+    """Thread-safe bounded cache of burned single-use SSO `jti` nonces to block replay attacks."""
+
+    def __init__(self, max_entries: int = 2048) -> None:
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._used: OrderedDict[str, float] = OrderedDict()
+
+    def try_consume(self, jti: str, ttl_sec: float = 120.0) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, exp in self._used.items() if exp < now]
+            for k in expired:
+                self._used.pop(k, None)
+            if jti in self._used:
+                return False
+            while len(self._used) >= self._max_entries:
+                self._used.popitem(last=False)
+            self._used[jti] = now + ttl_sec
+            return True
 
 
 def build_apple_doh_mobileconfig(
@@ -1064,6 +1176,12 @@ class _SharedApiContext:
         tls_cert_der_by_port: dict[str, bytes] | None = None,
         letsencrypt_live_dir: Path | None = None,
         admin_fail_delay_sec: float = 0.25,
+        agh_api_base_url: str = "http://127.0.0.1:3000",
+        agh_config_path: Path | None = None,
+        sniproxy_conf_path: Path | None = None,
+        warp_http_requester: Any | None = None,
+        warp_trace_prober: Any | None = None,
+        warp_netns_applier: Any | None = None,
     ) -> None:
         self.db = db
         self.local_node_id = local_node_id
@@ -1077,6 +1195,12 @@ class _SharedApiContext:
         self.tls_cert_der_by_port: dict[str, bytes] = dict(tls_cert_der_by_port or {})
         self.letsencrypt_live_dir = letsencrypt_live_dir or Path("/etc/letsencrypt/live")
         self.admin_fail_delay_sec = float(admin_fail_delay_sec)
+        self.agh_api_base_url = agh_api_base_url
+        self.agh_config_path = agh_config_path
+        self.sniproxy_conf_path = sniproxy_conf_path
+        self.warp_http_requester = warp_http_requester
+        self.warp_trace_prober = warp_trace_prober
+        self.warp_netns_applier = warp_netns_applier
 
         self.ip_failures = _BoundedFailureWindow()
         self.subnet_failures = _BoundedFailureWindow()
@@ -1086,9 +1210,58 @@ class _SharedApiContext:
         self.kdf_semaphore = threading.BoundedSemaphore(4)
         self.scram_sessions = _ScramSessionStore()
         self.admin_sessions = _AdminSessionStore(mesh_secret or secrets.token_hex(16))
+        self.consumed_sso_nonces = _ConsumedSsoNonceStore()
 
         self._cert_cache_lock = threading.Lock()
         self._cert_cache: dict[str, tuple[float, bytes]] = {}
+        self._reconcile_thread_lock = threading.Lock()
+
+        # Seed default 11 rule groups (and migrate legacy custom/excluded files once if present)
+        try:
+            self.db.ensure_default_dns_rules(state_dir=self.state_dir)
+        except Exception:
+            pass
+
+    def ensure_local_admin_path_recorded(self) -> None:
+        if not self.local_node_id:
+            return
+        adm_path = self.resolve_users_admin_path()
+        if not adm_path:
+            return
+        ln = self.db.get_node(self.local_node_id)
+        if ln and str(ln.get("admin_path") or "") != adm_path:
+            self.db.update_node_wg_telemetry(self.local_node_id, admin_path=adm_path)
+
+    def resolve_local_role(self) -> str:
+        if self.local_node_id:
+            ln = self.db.get_node(self.local_node_id)
+            if ln and ln.get("role"):
+                return str(ln["role"])
+        env = self.load_state_env()
+        return str(env.get("MESH_ROLE") or "exit").strip() or "exit"
+
+    def reconcile_local_routing(self) -> dict[str, Any]:
+        return reconcile_local_dns_routing(
+            self.db,
+            self.state_dir,
+            local_node_id=self.local_node_id,
+            agh_config_path=self.agh_config_path,
+            agh_api_base_url=self.agh_api_base_url,
+            sniproxy_conf_path=self.sniproxy_conf_path,
+        )
+
+    def reconcile_local_routing_async(self) -> None:
+        def _runner() -> None:
+            if not self._reconcile_thread_lock.acquire(blocking=False):
+                return
+            try:
+                self.reconcile_local_routing()
+            except Exception:
+                pass
+            finally:
+                self._reconcile_thread_lock.release()
+
+        threading.Thread(target=_runner, name="combain-dns-reconcile", daemon=True).start()
 
     def load_state_env(self) -> dict[str, str]:
         env_map: dict[str, str] = {}
@@ -2205,6 +2378,54 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self._build_admin_overview(), headers)
             return
 
+        if sub_path == "/api/sso-consume":
+            parsed_qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            raw_ticket = str(parsed_qs.get("ticket") or "").strip()
+            raw_tab = str(parsed_qs.get("tab") or "users").strip().lower()
+            safe_tab = raw_tab if raw_tab in ("users", "dns", "rules") else "users"
+
+            verified = verify_admin_sso_ticket(
+                self.server.mesh_secret,
+                raw_ticket,
+                expected_dst_node_id=self.server.local_node_id,
+            )
+            if not verified:
+                self._send_json(401, {"ok": False, "error": "invalid_or_expired_sso_ticket"}, headers)
+                return
+            _sso_user, jti = verified
+            if not self.server.ctx.consumed_sso_nonces.try_consume(jti):
+                self._send_json(401, {"ok": False, "error": "sso_ticket_already_used"}, headers)
+                return
+
+            exp_user, _exp_pass = self.server.ctx.resolve_admin_credentials()
+            tok, _csrf = self.server.ctx.admin_sessions.create(exp_user or _sso_user)
+            if self._is_https_request():
+                cookie_hdr = (
+                    f"__Host-combain_adm={tok}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SEC}"
+                )
+            else:
+                cookie_hdr = (
+                    f"combain_adm={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_SEC}"
+                )
+            headers["Set-Cookie"] = cookie_hdr
+            nonce = secrets.token_urlsafe(16)
+            admin_prefix = self.server.ctx.resolve_users_admin_path()
+            target_loc = f"/{admin_prefix}/#{safe_tab}"
+            headers["Content-Security-Policy"] = (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+            )
+            bounce_html = (
+                "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"referrer\" content=\"no-referrer\"><title>Combain SSO</title></head>"
+                "<body style=\"background:#0b0f17;color:#8b98ae;font-family:system-ui,sans-serif;padding:24px\">"
+                "Переход в панель управления ноды…"
+                f"<script nonce=\"{nonce}\">window.location.replace({json.dumps(target_loc)});</script>"
+                "</body></html>"
+            )
+            self._send_bytes(200, bounce_html.encode("utf-8"), "text/html; charset=utf-8", headers)
+            return
+
         self._send_json(404, {"error": "not_found"}, headers)
 
     def _handle_admin_post(self, sub_path: str, body: bytes) -> None:
@@ -2305,6 +2526,18 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             self._handle_admin_dns_settings(data, headers)
             return
 
+        if sub_path == "/api/dns/rules":
+            self._handle_admin_dns_rules(data, headers)
+            return
+
+        if sub_path == "/api/dns/wg-tunnel":
+            self._handle_admin_wg_tunnel(data, headers)
+            return
+
+        if sub_path == "/api/admin/jump-node":
+            self._handle_admin_jump_node(data, sess, headers)
+            return
+
         self._send_json(404, {"error": "not_found"}, headers)
 
     def _admin_host_and_spki(self) -> tuple[str, str, str]:
@@ -2395,9 +2628,14 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         return out
 
     def _build_admin_overview(self) -> dict[str, Any]:
+        self.server.ctx.ensure_local_admin_path_recorded()
+        self.server.db.ensure_default_dns_rules(state_dir=self.server.ctx.state_dir)
         host, https_base, uri_spki = self._admin_host_and_spki()
         local_has_cascade = self.server.ctx.has_active_local_cascade()
         total_healthy = len(self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id))
+        local_role = self.server.ctx.resolve_local_role()
+        wg_local = get_local_wg_state(self.server.ctx.state_dir, role=local_role)
+
         raw_nodes = self.server.db.list_nodes(include_deleted=False)
         raw_nodes.sort(
             key=lambda n: (
@@ -2409,6 +2647,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         nodes_out = []
         for n in raw_nodes:
             is_loc = n["node_id"] == self.server.local_node_id
+            can_jump = bool(
+                not is_loc
+                and str(n.get("admin_path") or "").strip()
+                and (str(n.get("base_domain") or "").strip() or str(n.get("public_ip") or "").strip())
+            )
             nodes_out.append(
                 {
                     "node_id": n["node_id"],
@@ -2427,6 +2670,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     "dns_description": n.get("dns_description") or "",
                     "is_cdn": bool(int(n.get("is_cdn") or 0)),
                     "is_local": is_loc,
+                    "can_jump": can_jump,
+                    "wg_mode": wg_local["mode"] if is_loc else str(n.get("wg_mode") or "off"),
+                    "wg_status": wg_local["status"] if is_loc else str(n.get("wg_status") or "off"),
+                    "wg_exit_ip": wg_local["exit_ip"] if is_loc else str(n.get("wg_exit_ip") or ""),
+                    "wg_exit_country": wg_local["exit_country"] if is_loc else str(n.get("wg_exit_country") or ""),
                 }
             )
 
@@ -2452,6 +2700,33 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 }
             )
 
+        local_nid = self.server.local_node_id or ""
+        active_nids = [n["node_id"] for n in raw_nodes]
+        all_node_modes = self.server.db.get_all_node_dns_modes()
+        groups_out = []
+        for g in self.server.db.list_dns_rule_groups(include_deleted=False):
+            gid = g["group_id"]
+            def_m = g["default_mode"]
+            per_node = all_node_modes.get(gid, {})
+            node_modes_map = {nid: per_node.get(nid, def_m) for nid in active_nids}
+            if local_nid and local_nid not in node_modes_map:
+                node_modes_map[local_nid] = per_node.get(local_nid, def_m)
+            local_m = node_modes_map.get(local_nid, def_m) if local_nid else def_m
+            groups_out.append(
+                {
+                    "group_id": gid,
+                    "name": g["name"],
+                    "description": g["description"],
+                    "is_builtin": bool(g["is_builtin"]),
+                    "sort_order": int(g["sort_order"]),
+                    "default_mode": def_m,
+                    "local_mode": local_m,
+                    "node_modes": node_modes_map,
+                    "domains": g["domains"],
+                    "disabled_domains": g["disabled_domains"],
+                }
+            )
+
         users_out = [
             self._serialize_admin_user(u, host=host, https_base=https_base, uri_spki=uri_spki)
             for u in self.server.db.list_users(include_deleted=False)
@@ -2460,13 +2735,18 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             "server": {
                 "host": host,
                 "https_base": https_base,
-                "local_node_id": self.server.local_node_id,
+                "local_node_id": local_nid,
                 "next_suggested_code": generate_access_code(),
             },
             "nodes": nodes_out,
             "external_dns": ext_out,
             "dns_settings": {
                 "dns_allow_auto": self.server.db.get_dns_allow_auto(),
+            },
+            "wg_local": wg_local,
+            "dns_rules": {
+                "local_node_id": local_nid,
+                "groups": groups_out,
             },
             "users": users_out,
         }
@@ -2646,6 +2926,250 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             {"ok": True, "dns_settings": {"dns_allow_auto": self.server.db.get_dns_allow_auto()}},
             headers,
         )
+
+    def _sync_local_wg_telemetry_to_db(self, wg_state: dict[str, Any]) -> None:
+        if self.server.local_node_id:
+            self.server.db.update_node_wg_telemetry(
+                self.server.local_node_id,
+                wg_mode=str(wg_state.get("mode") or "off"),
+                wg_status=str(wg_state.get("status") or "off"),
+                wg_exit_ip=str(wg_state.get("exit_ip") or ""),
+                wg_exit_country=str(wg_state.get("exit_country") or ""),
+            )
+
+    def _handle_admin_wg_tunnel(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        action = str(data.get("action") or "").strip().lower()
+        ctx = self.server.ctx
+        role = ctx.resolve_local_role()
+
+        try:
+            if action == "enable_warp":
+                wg_state = enable_warp_tunnel(
+                    ctx.state_dir,
+                    license_key=str(data.get("license_key") or ""),
+                    role=role,
+                    http_requester=ctx.warp_http_requester,
+                    trace_prober=ctx.warp_trace_prober,
+                    netns_applier=ctx.warp_netns_applier,
+                )
+            elif action == "set_custom_wg":
+                env = ctx.load_state_env()
+                own_ips: set[str] = set()
+                for cand in (env.get("SERVER_IP", ""), env.get("SERVER_IPV6", "")):
+                    if cand:
+                        own_ips.add(cand)
+                if self.server.local_node_id:
+                    ln = self.server.db.get_node(self.server.local_node_id)
+                    if ln:
+                        for cand in (ln.get("public_ip") or "", ln.get("public_ipv6") or ""):
+                            if cand:
+                                own_ips.add(str(cand))
+                wg_state = enable_custom_wg_tunnel(
+                    ctx.state_dir,
+                    str(data.get("wg_conf") or ""),
+                    role=role,
+                    own_ips=own_ips,
+                    trace_prober=ctx.warp_trace_prober,
+                    netns_applier=ctx.warp_netns_applier,
+                )
+            elif action == "disable":
+                wg_state = disable_wg_tunnel(ctx.state_dir, role=role)
+            elif action == "check":
+                wg_state, _changed = check_wg_tunnel_health(
+                    ctx.state_dir,
+                    role=role,
+                    trace_prober=ctx.warp_trace_prober,
+                    netns_applier=ctx.warp_netns_applier,
+                )
+            else:
+                self._send_json(400, {"ok": False, "error": "unknown_action"}, headers)
+                return
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "invalid_wg_config", "message": str(exc)}, headers)
+            return
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": "wg_tunnel_failed", "message": str(exc)}, headers)
+            return
+
+        self._sync_local_wg_telemetry_to_db(wg_state)
+        ctx.reconcile_local_routing()
+        self._trigger_post_admin_sync()
+        self._send_json(
+            200,
+            {"ok": True, "wg_local": wg_state, "overview": self._build_admin_overview()},
+            headers,
+        )
+
+    def _handle_admin_dns_rules(self, data: dict[str, Any], headers: dict[str, str]) -> None:
+        action = str(data.get("action") or "").strip().lower()
+        ctx = self.server.ctx
+        self.server.db.ensure_default_dns_rules(state_dir=ctx.state_dir)
+        local_nid = self.server.local_node_id or "local"
+
+        try:
+            if action == "set_local_modes":
+                modes_in = data.get("modes")
+                if not isinstance(modes_in, dict):
+                    raise ValueError("Параметр modes должен быть словарём {group_id: mode}.")
+                if bool(data.get("auto_enable_warp")):
+                    cur_wg = get_local_wg_state(ctx.state_dir, role=ctx.resolve_local_role())
+                    if cur_wg["mode"] == "off":
+                        new_wg = enable_warp_tunnel(
+                            ctx.state_dir,
+                            role=ctx.resolve_local_role(),
+                            http_requester=ctx.warp_http_requester,
+                            trace_prober=ctx.warp_trace_prober,
+                            netns_applier=ctx.warp_netns_applier,
+                        )
+                        self._sync_local_wg_telemetry_to_db(new_wg)
+                self.server.db.set_node_dns_modes(
+                    local_nid,
+                    {str(k): str(v) for k, v in modes_in.items()},
+                )
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "copy_from_node":
+                src_nid = str(data.get("source_node_id") or "").strip()
+                self.server.db.copy_node_dns_modes(src_nid, local_nid)
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "create_group":
+                raw_doms = str(data.get("raw_domains") or "")
+                doms_arr = data.get("domains") if isinstance(data.get("domains"), list) else None
+                grp = self.server.db.create_custom_dns_rule_group(
+                    name=str(data.get("name") or ""),
+                    description=str(data.get("description") or ""),
+                    raw_domains=raw_doms,
+                    domains=[str(x) for x in doms_arr] if doms_arr else None,
+                    default_mode=str(data.get("default_mode") or "proxy"),
+                )
+                if data.get("local_mode") is not None:
+                    self.server.db.set_node_dns_modes(local_nid, {grp["group_id"]: str(data["local_mode"])})
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(
+                    200,
+                    {"ok": True, "group_id": grp["group_id"], "overview": self._build_admin_overview()},
+                    headers,
+                )
+                return
+
+            if action == "update_group":
+                gid = str(data.get("group_id") or "").strip()
+                self.server.db.update_dns_rule_group_meta(
+                    gid,
+                    name=str(data["name"]) if data.get("name") is not None else None,
+                    description=str(data["description"]) if data.get("description") is not None else None,
+                )
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "delete_group":
+                gid = str(data.get("group_id") or "").strip()
+                if not self.server.db.delete_dns_rule_group(gid):
+                    self._send_json(404, {"ok": False, "error": "group_not_found"}, headers)
+                    return
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "add_domains":
+                gid = str(data.get("group_id") or "").strip()
+                raw_doms = str(data.get("raw_domains") or "")
+                doms_arr = data.get("domains") if isinstance(data.get("domains"), list) else None
+                self.server.db.add_domains_to_group(
+                    gid,
+                    raw_domains=raw_doms,
+                    domains=[str(x) for x in doms_arr] if doms_arr else None,
+                )
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "toggle_domain":
+                gid = str(data.get("group_id") or "").strip()
+                dom = str(data.get("domain") or "").strip()
+                self.server.db.toggle_domain_in_group(
+                    gid,
+                    dom,
+                    disabled=bool(data.get("disabled", True)),
+                    remove=bool(data.get("remove", False)),
+                )
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            if action == "reset_defaults":
+                self.server.db.ensure_default_dns_rules(state_dir=ctx.state_dir, restore_defaults=True)
+                ctx.reconcile_local_routing()
+                self._trigger_post_admin_sync()
+                self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
+                return
+
+            self._send_json(400, {"ok": False, "error": "unknown_action"}, headers)
+        except KeyError as exc:
+            self._send_json(404, {"ok": False, "error": "not_found", "message": str(exc).strip("'")}, headers)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "invalid_dns_rule", "message": str(exc)}, headers)
+
+    def _handle_admin_jump_node(
+        self,
+        data: dict[str, Any],
+        sess: dict[str, Any],
+        headers: dict[str, str],
+    ) -> None:
+        target_nid = str(data.get("target_node_id") or "").strip()
+        raw_tab = str(data.get("tab") or "users").strip().lower()
+        safe_tab = raw_tab if raw_tab in ("users", "dns", "rules") else "users"
+
+        if not target_nid or target_nid == self.server.local_node_id:
+            self._send_json(400, {"ok": False, "error": "invalid_target_node"}, headers)
+            return
+
+        target = self.server.db.get_node(target_nid)
+        if not target or int(target.get("deleted") or 0) != 0:
+            self._send_json(404, {"ok": False, "error": "target_node_not_found"}, headers)
+            return
+
+        target_adm_path = str(target.get("admin_path") or "").strip().strip("/")
+        target_host = (
+            str(target.get("base_domain") or "").strip()
+            or str(target.get("public_ip") or "").strip()
+        )
+        if not target_adm_path or not target_host:
+            self._send_json(
+                400,
+                {
+                    "ok": False,
+                    "error": "target_admin_path_unavailable",
+                    "message": "Целевая нода ещё не передала адрес своей панели — нажмите «Синхронизировать сейчас».",
+                },
+                headers,
+            )
+            return
+
+        ticket = create_admin_sso_ticket(
+            self.server.mesh_secret,
+            src_node_id=self.server.local_node_id,
+            dst_node_id=target["node_id"],
+            admin_user=str(sess.get("user") or "admin"),
+        )
+        host_fmt = f"[{target_host}]" if ":" in target_host and not target_host.startswith("[") else target_host
+        redirect_url = (
+            f"https://{host_fmt}/{target_adm_path}/api/sso-consume?"
+            + urllib.parse.urlencode({"ticket": ticket, "tab": safe_tab})
+        )
+        self._send_json(200, {"ok": True, "redirect_url": redirect_url}, headers)
 
     def _trigger_post_admin_sync(self) -> None:
         if self.server.sync_engine is not None:
@@ -3108,6 +3632,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     self.server.sync_engine.sync_xui()
                 except Exception:
                     pass
+            if (
+                stats.get("dns_rule_groups_applied", 0) > 0
+                or stats.get("dns_node_modes_applied", 0) > 0
+            ):
+                self.server.ctx.reconcile_local_routing_async()
 
             if self.server.sync_engine is not None:
                 self.server.sync_engine.trigger_sync_async()
@@ -3171,6 +3700,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     self.server.sync_engine.sync_xui()
                 except Exception:
                     pass
+            if (
+                stats.get("dns_rule_groups_applied", 0) > 0
+                or stats.get("dns_node_modes_applied", 0) > 0
+            ):
+                self.server.ctx.reconcile_local_routing_async()
 
             local_delta = self.server.db.export_delta(since_ms=since_ms)
             self._send_json(
@@ -3257,6 +3791,12 @@ class MeshAPIServer:
         tls_cert_der_by_port: dict[str, bytes] | None = None,
         letsencrypt_live_dir: Path | None = None,
         admin_fail_delay_sec: float = 0.25,
+        agh_api_base_url: str = "http://127.0.0.1:3000",
+        agh_config_path: Path | None = None,
+        sniproxy_conf_path: Path | None = None,
+        warp_http_requester: Any | None = None,
+        warp_trace_prober: Any | None = None,
+        warp_netns_applier: Any | None = None,
     ) -> None:
         self.db = db
         self.local_node_id = local_node_id
@@ -3279,6 +3819,12 @@ class MeshAPIServer:
             tls_cert_der_by_port=tls_cert_der_by_port,
             letsencrypt_live_dir=letsencrypt_live_dir,
             admin_fail_delay_sec=admin_fail_delay_sec,
+            agh_api_base_url=agh_api_base_url,
+            agh_config_path=agh_config_path,
+            sniproxy_conf_path=sniproxy_conf_path,
+            warp_http_requester=warp_http_requester,
+            warp_trace_prober=warp_trace_prober,
+            warp_netns_applier=warp_netns_applier,
         )
 
         self._servers: list[_MeshHTTPServer] = []

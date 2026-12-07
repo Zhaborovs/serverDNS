@@ -202,6 +202,9 @@ _mesh_build_node_extra_args() {
     if [[ "${DNS_NODE_HIDDEN:-}" =~ ^[01]$ ]] && grep -q -- '--dns-hidden' <<< "$help_txt"; then
         _MESH_EXTRA_ARGS+=(--dns-hidden "${DNS_NODE_HIDDEN}")
     fi
+    if [[ -n "${USERS_ADMIN_PATH:-}" ]] && grep -q -- '--admin-path' <<< "$help_txt"; then
+        _MESH_EXTRA_ARGS+=(--admin-path "${USERS_ADMIN_PATH}")
+    fi
 }
 
 # Автоматический неинтерактивный подъем локальной БД пользователей и API на одиночном сервере (и при comb update)
@@ -1037,9 +1040,10 @@ mod_mesh_dns_and_location_menu() {
         echo " 6) Изменить сторонний DNS-сервер (порядок, описание, CDN, вкл/выкл)"
         echo " 7) Удалить сторонний DNS-сервер из списка"
         echo " 8) Переключить показ пункта «⚡ Автоматический выбор» у клиентов"
+        echo " 9) 🟣 Байпас WG / Cloudflare WARP и правила маршрутов Smart DNS (3 режима)"
         echo " 0) Назад"
         local dl_choice
-        read -rp "Выберите действие [0-8]: " dl_choice
+        read -rp "Выберите действие [0-9]: " dl_choice
 
         case "$dl_choice" in
             1)
@@ -1161,6 +1165,48 @@ mod_mesh_dns_and_location_menu() {
                 read -rp "Показывать в приложении опциональный пункт «⚡ Автоматический выбор»? [y/N]: " a_ans
                 [[ "${a_ans,,}" == "y" ]] && a_val="1"
                 MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-set-auto --state-dir "${STATE_DIR}" --allow "$a_val" || log_warn "Не удалось сохранить настройку."
+                ;;
+            9)
+                echo ""
+                echo -e "${BOLD}--- Туннель Байпас WG (только этот сервер) ---${NC}"
+                python3 "$py_bin" wg-status --state-dir "${STATE_DIR}" || true
+                echo ""
+                echo -e "${BOLD}--- Группы маршрутов Smart DNS на этом сервере ---${NC}"
+                python3 "$py_bin" dns-rules-list --state-dir "${STATE_DIR}" || true
+                echo ""
+                echo " w1) Включить Авто Cloudflare WARP + пустить Google Gemini в Байпас WG (1 клик)"
+                echo " w2) Включить Авто Cloudflare WARP (с опциональным ключом WARP+)"
+                echo " w3) Подключить свой конфиг WireGuard (.conf файл)"
+                echo " w4) Переключить режим любой группы (direct / proxy / wg)"
+                echo " w0) Выключить Байпас WG на этом сервере"
+                local wg_act
+                read -rp "Действие [w1/w2/w3/w4/w0 или Enter = назад]: " wg_act
+                case "$wg_act" in
+                    w1)
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-warp --state-dir "${STATE_DIR}" && \
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-rules-set-mode --state-dir "${STATE_DIR}" --group google_gemini --mode wg || \
+                        log_warn "Ошибка включения WARP для Google Gemini."
+                        ;;
+                    w2)
+                        local w_lic=""
+                        read -rp "Ключ WARP+ (необязательно, Enter = бесплатный WARP): " w_lic
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-warp --state-dir "${STATE_DIR}" --license "$w_lic" || log_warn "Ошибка включения WARP."
+                        ;;
+                    w3)
+                        local w_cf=""
+                        read -rp "Путь к файлу WireGuard .conf на сервере: " w_cf
+                        [[ -n "$w_cf" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-custom --state-dir "${STATE_DIR}" --conf-file "$w_cf" || true
+                        ;;
+                    w4)
+                        local g_id g_mode
+                        read -rp "GROUP_ID (напр. google_gemini, openai, anthropic): " g_id
+                        read -rp "Режим [direct = Без прокси / proxy = Прокси-адрес / wg = Байпас WG]: " g_mode
+                        [[ -n "$g_id" && -n "$g_mode" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-rules-set-mode --state-dir "${STATE_DIR}" --group "$g_id" --mode "$g_mode" || true
+                        ;;
+                    w0)
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-disable --state-dir "${STATE_DIR}" || true
+                        ;;
+                esac
                 ;;
             0) return 0 ;;
             *) log_warn "Неверный выбор." ;;

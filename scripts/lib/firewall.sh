@@ -107,6 +107,9 @@ fw_apply_base_rules() {
     # Диапазон внутренних инбаундов Xray (20443-20447) — только loopback
     iptables -A "$chain" -p tcp --dport 20443:20447 ! -i lo -j DROP
 
+    # Изолированный veth-линк неймспейса Байпас WG (ip netns combain-warp: 10.200.99.2/32 -> 10.200.99.1)
+    iptables -A "$chain" -i veth-warp-host -s 10.200.99.2/32 -j ACCEPT
+
     # Возврат в основную цепочку INPUT для всего остального трафика
     iptables -A "$chain" -j RETURN
 

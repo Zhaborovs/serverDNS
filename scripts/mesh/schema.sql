@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS nodes (
     dns_sort_order INTEGER NOT NULL DEFAULT 100,
     dns_description TEXT NOT NULL DEFAULT '',
     is_cdn INTEGER NOT NULL DEFAULT 0,
+    admin_path TEXT NOT NULL DEFAULT '',
+    wg_mode TEXT NOT NULL DEFAULT 'off',
+    wg_status TEXT NOT NULL DEFAULT 'off',
+    wg_exit_ip TEXT NOT NULL DEFAULT '',
+    wg_exit_country TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'online',
     last_seen INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
@@ -84,9 +89,33 @@ CREATE TABLE IF NOT EXISTS cluster_settings (
     deleted INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS dns_rule_groups (
+    group_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    default_mode TEXT NOT NULL DEFAULT 'proxy' CHECK(default_mode IN ('direct', 'proxy', 'wg')),
+    domains_json TEXT NOT NULL DEFAULT '[]',
+    disabled_domains_json TEXT NOT NULL DEFAULT '[]',
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS dns_node_modes (
+    node_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'proxy' CHECK(mode IN ('direct', 'proxy', 'wg')),
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(node_id, group_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_nodes_updated_at ON nodes(updated_at);
 CREATE INDEX IF NOT EXISTS idx_users_updated_at ON users(updated_at);
 CREATE INDEX IF NOT EXISTS idx_user_devices_updated_at ON user_devices(updated_at);
 CREATE INDEX IF NOT EXISTS idx_user_devices_user_active ON user_devices(user_id, deleted);
 CREATE INDEX IF NOT EXISTS idx_external_dns_updated_at ON external_dns(updated_at);
 CREATE INDEX IF NOT EXISTS idx_cluster_settings_updated_at ON cluster_settings(updated_at);
+CREATE INDEX IF NOT EXISTS idx_dns_rule_groups_updated_at ON dns_rule_groups(updated_at);
+CREATE INDEX IF NOT EXISTS idx_dns_node_modes_updated_at ON dns_node_modes(updated_at);

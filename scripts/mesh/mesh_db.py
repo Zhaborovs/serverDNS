@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,13 @@ import uuid
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+DEFAULT_GEO_PRESET_PATH = Path(__file__).resolve().parents[2] / "config" / "presets" / "geo_domains.list"
+
+VALID_DNS_MODES: tuple[str, ...] = ("direct", "proxy", "wg")
+VALID_WG_MODES: tuple[str, ...] = ("off", "warp_auto", "custom_wg")
+VALID_WG_STATUSES: tuple[str, ...] = ("off", "active", "degraded", "error")
+_FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_ADMIN_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 
 # Self-service HWID reset cooldown: 7 days in milliseconds
 SELF_RESET_COOLDOWN_MS = 7 * 86_400_000
@@ -77,6 +85,11 @@ NODE_COLUMNS = (
     "dns_sort_order",
     "dns_description",
     "is_cdn",
+    "admin_path",
+    "wg_mode",
+    "wg_status",
+    "wg_exit_ip",
+    "wg_exit_country",
     "status",
     "last_seen",
     "updated_at",
@@ -188,6 +201,42 @@ CLUSTER_SETTING_COLUMNS = (
     "value",
     "updated_at",
     "deleted",
+)
+
+DNS_RULE_GROUP_COLUMNS = (
+    "group_id",
+    "name",
+    "description",
+    "default_mode",
+    "domains_json",
+    "disabled_domains_json",
+    "is_builtin",
+    "sort_order",
+    "updated_at",
+    "deleted",
+)
+
+DNS_NODE_MODE_COLUMNS = (
+    "node_id",
+    "group_id",
+    "mode",
+    "updated_at",
+    "deleted",
+)
+
+# Metadata mapping `# --- Section Title ---` in `config/presets/geo_domains.list` to stable group IDs & descriptions
+BUILTIN_GEO_SECTION_META: tuple[tuple[str, str, str, str, int], ...] = (
+    ("openai", "openai", "OpenAI / ChatGPT / Sora", "ChatGPT, OpenAI API, Sora и авторизация Auth0", 100),
+    ("gemini", "google_gemini", "Google Gemini / AI Studio / NotebookLM", "Gemini, AI Studio, NotebookLM, DeepMind, Jules и Labs", 110),
+    ("antigravity", "google_antigravity", "Google Antigravity IDE", "Antigravity IDE, Cloud Code и OAuth2 авторизация", 120),
+    ("anthropic", "anthropic", "Anthropic / Claude", "Claude AI и API Anthropic", 130),
+    ("grok", "xai_grok", "xAI / Grok", "Нейросеть Grok и платформа x.ai", 140),
+    ("copilot", "microsoft_copilot", "Microsoft & GitHub Copilot", "Microsoft Copilot, Bing AI и GitHub Copilot", 150),
+    ("perplexity", "other_ai", "Perplexity & ElevenLabs", "Поисковик Perplexity AI и синтез речи ElevenLabs", 160),
+    ("spotify", "productivity_music", "Spotify / JetBrains / Notion / Canva", "Музыка, IDE и сервисы продуктивности", 170),
+    ("autodesk", "autodesk_fusion", "Autodesk Fusion 360", "Облачные сервисы САПР Autodesk Fusion", 180),
+    ("telegram", "telegram_web", "Веб-клиент Telegram", "Веб-версия и превью ссылок t.me / telegram.org", 190),
+    ("определители ip", "ip_checkers", "Тестовые определители IP (2ip / ifconfig)", "Сайты проверки подмены IP через Smart DNS", 200),
 )
 
 USER_COLUMNS = (
@@ -484,6 +533,165 @@ def sanitize_country_code(raw: str | None) -> str:
     return cc
 
 
+def sanitize_admin_path(raw: str | None) -> str:
+    s = (raw or "").strip().strip("/")
+    if not s:
+        return ""
+    if not _ADMIN_PATH_RE.match(s):
+        return ""
+    return s
+
+
+def sanitize_dns_mode(raw: str | None, default: str = "proxy") -> str:
+    m = (raw or "").strip().lower()
+    if not m:
+        return default
+    if m not in VALID_DNS_MODES:
+        raise ValueError(f"Недопустимый режим маршрута: {raw!r} (ожидается direct, proxy или wg)")
+    return m
+
+
+def normalize_domain_entry(raw: str | None) -> str:
+    """
+    Clean and validate a domain name from user input (`https://*.Gemini.Google.com/app?x=1` -> `gemini.google.com`).
+    Rejects raw IP literals, localhost, single-label hosts, and invalid characters.
+    """
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        parsed = urllib.parse.urlsplit(s)
+        s = (parsed.hostname or "").strip().lower()
+    else:
+        s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+        if ":" in s and not s.startswith("["):
+            s = s.split(":", 1)[0].strip()
+
+    while s.startswith("*.") or s.startswith("."):
+        s = s[2:] if s.startswith("*.") else s[1:]
+    s = s.rstrip(".")
+
+    if not s or len(s) > 253:
+        raise ValueError(f"Пустой или слишком длинный домен: {raw!r}")
+    if sanitize_ip_str(s):
+        raise ValueError(f"Укажите доменное имя, а не IP-адрес: {s}")
+
+    try:
+        s_ascii = s.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError(f"Некорректное доменное имя: {raw!r}") from exc
+
+    labels = s_ascii.split(".")
+    if len(labels) < 2:
+        raise ValueError(f"Некорректный домен (нужен домен второго уровня и выше): {s}")
+    if labels[-1] in ("local", "lan", "internal", "localhost", "invalid") or s_ascii == "localhost":
+        raise ValueError(f"Локальный домен запрещён в Smart DNS: {s}")
+    for lbl in labels:
+        if not _FQDN_LABEL_RE.match(lbl) and not lbl.startswith("xn--"):
+            raise ValueError(f"Некорректный символ в домене: {s}")
+    if labels[-1].isdigit():
+        raise ValueError(f"TLD домена не может состоять только из цифр: {s}")
+    return s_ascii
+
+
+def parse_domain_inputs(
+    raw_domains: str | None = None,
+    domains_list: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Parse & deduplicate domains from both a free-form string (spaces/commas/newlines) and/or a list."""
+    tokens: list[str] = []
+    if raw_domains:
+        for tok in re.split(r"[\s,;]+", str(raw_domains)):
+            if tok.strip():
+                tokens.append(tok.strip())
+    if domains_list:
+        for item in domains_list:
+            if item is not None:
+                for tok in re.split(r"[\s,;]+", str(item)):
+                    if tok.strip():
+                        tokens.append(tok.strip())
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        dom = normalize_domain_entry(tok)
+        if dom and dom not in seen:
+            seen.add(dom)
+            cleaned.append(dom)
+    return cleaned
+
+
+def domain_specificity_key(domain: str) -> tuple[int, int, str]:
+    """Sort key placing deeper/longer subdomains strictly before broader parent domains."""
+    d = domain.strip().lower()
+    return (-d.count("."), -len(d), d)
+
+
+def parse_builtin_geo_groups(preset_path: Path | None = None) -> list[dict[str, Any]]:
+    """Parse `config/presets/geo_domains.list` into structured builtin rule groups."""
+    path = preset_path if preset_path is not None else DEFAULT_GEO_PRESET_PATH
+    if not path.is_file():
+        return []
+
+    sections: list[tuple[str, list[str]]] = []
+    current_title = "Общие домены"
+    current_domains: list[str] = []
+
+    for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            m = re.match(r"^#\s*---\s*(.+?)\s*---\s*$", line)
+            if m:
+                if current_domains:
+                    sections.append((current_title, current_domains))
+                    current_domains = []
+                current_title = m.group(1).strip()
+            continue
+        try:
+            dom = normalize_domain_entry(line)
+        except ValueError:
+            continue
+        if dom not in current_domains:
+            current_domains.append(dom)
+
+    if current_domains:
+        sections.append((current_title, current_domains))
+
+    groups: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for idx, (sec_title, doms) in enumerate(sections):
+        low_title = sec_title.lower()
+        matched_meta = None
+        for needle, gid, friendly_name, desc, order in BUILTIN_GEO_SECTION_META:
+            if needle in low_title and gid not in used_ids:
+                matched_meta = (gid, friendly_name, desc, order)
+                break
+        if matched_meta is not None:
+            gid, name, desc, sort_ord = matched_meta
+        else:
+            slug = re.sub(r"[^a-z0-9]+", "_", low_title).strip("_")[:24] or f"preset_{idx + 1}"
+            gid = slug if slug not in used_ids else f"{slug}_{idx + 1}"
+            name = sec_title
+            desc = "Системная группа Smart DNS"
+            sort_ord = 210 + idx * 10
+
+        used_ids.add(gid)
+        groups.append(
+            {
+                "group_id": gid,
+                "name": name,
+                "description": desc,
+                "default_mode": "proxy",
+                "domains": doms,
+                "disabled_domains": [],
+                "is_builtin": 1,
+                "sort_order": sort_ord,
+            }
+        )
+    return groups
+
+
 def normalize_doh_url_input(raw_url: str | None) -> str:
     """
     Normalize a DoH endpoint URL (`https://host[:port]/path`) while preserving custom profile paths (`/p2`, `/abc123`).
@@ -663,6 +871,11 @@ class MeshDB:
                 ("dns_sort_order", "INTEGER NOT NULL DEFAULT 100"),
                 ("dns_description", "TEXT NOT NULL DEFAULT ''"),
                 ("is_cdn", "INTEGER NOT NULL DEFAULT 0"),
+                ("admin_path", "TEXT NOT NULL DEFAULT ''"),
+                ("wg_mode", "TEXT NOT NULL DEFAULT 'off'"),
+                ("wg_status", "TEXT NOT NULL DEFAULT 'off'"),
+                ("wg_exit_ip", "TEXT NOT NULL DEFAULT ''"),
+                ("wg_exit_country", "TEXT NOT NULL DEFAULT ''"),
             )
             for col, col_def in node_migrations:
                 if col not in node_cols:
@@ -758,6 +971,11 @@ class MeshDB:
         dns_sort_order: int | None = None,
         dns_description: str | None = None,
         is_cdn: int | bool | None = None,
+        admin_path: str | None = None,
+        wg_mode: str | None = None,
+        wg_status: str | None = None,
+        wg_exit_ip: str | None = None,
+        wg_exit_country: str | None = None,
         status: str = "online",
         last_seen: int | None = None,
         updated_at: int | None = None,
@@ -819,6 +1037,31 @@ class MeshDB:
                 if is_cdn is not None
                 else (int(existing["is_cdn"]) if existing else 0)
             )
+            eff_admin_path = (
+                sanitize_admin_path(admin_path)
+                if admin_path is not None and sanitize_admin_path(admin_path)
+                else (str(existing["admin_path"] or "") if existing else "")
+            )
+            eff_wg_mode = (
+                wg_mode
+                if wg_mode in VALID_WG_MODES
+                else (str(existing["wg_mode"] or "off") if existing else "off")
+            )
+            eff_wg_status = (
+                wg_status
+                if wg_status in VALID_WG_STATUSES
+                else (str(existing["wg_status"] or "off") if existing else "off")
+            )
+            eff_wg_exit_ip = (
+                sanitize_ip_str(wg_exit_ip)
+                if wg_exit_ip is not None
+                else (str(existing["wg_exit_ip"] or "") if existing else "")
+            )
+            eff_wg_exit_cc = (
+                str(wg_exit_country).strip().upper()[:2]
+                if wg_exit_country is not None
+                else (str(existing["wg_exit_country"] or "") if existing else "")
+            )
             eff_name = name or (str(existing["name"] or "") if existing else "")
 
             with self._conn:
@@ -830,8 +1073,9 @@ class MeshDB:
                         xhttp_path, ws_path, vless_pub_key, awg_port, wg_pubkey, wg_port,
                         ip_spki_pin, custom_dot_port, dns_capable,
                         dns_hidden, dns_sort_order, dns_description, is_cdn,
+                        admin_path, wg_mode, wg_status, wg_exit_ip, wg_exit_country,
                         status, last_seen, updated_at, deleted
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(node_id) DO UPDATE SET
                         name = excluded.name,
                         role = excluded.role,
@@ -855,6 +1099,11 @@ class MeshDB:
                         dns_sort_order = excluded.dns_sort_order,
                         dns_description = excluded.dns_description,
                         is_cdn = excluded.is_cdn,
+                        admin_path = CASE WHEN excluded.admin_path != '' THEN excluded.admin_path ELSE nodes.admin_path END,
+                        wg_mode = excluded.wg_mode,
+                        wg_status = excluded.wg_status,
+                        wg_exit_ip = excluded.wg_exit_ip,
+                        wg_exit_country = excluded.wg_exit_country,
                         status = excluded.status,
                         last_seen = excluded.last_seen,
                         updated_at = excluded.updated_at,
@@ -884,6 +1133,11 @@ class MeshDB:
                         eff_sort_order,
                         eff_desc,
                         eff_is_cdn,
+                        eff_admin_path,
+                        eff_wg_mode,
+                        eff_wg_status,
+                        eff_wg_exit_ip,
+                        eff_wg_exit_cc,
                         status,
                         seen,
                         ts,
@@ -974,6 +1228,59 @@ class MeshDB:
             updated = self.get_node(str(row["node_id"]))
             assert updated is not None
             return updated
+
+    def update_node_wg_telemetry(
+        self,
+        node_id: str,
+        *,
+        admin_path: str | None = None,
+        wg_mode: str | None = None,
+        wg_status: str | None = None,
+        wg_exit_ip: str | None = None,
+        wg_exit_country: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update local node's secret `admin_path` and/or public WG bypass telemetry with LWW bump."""
+        nid = (node_id or "").strip()
+        if not nid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE node_id = ? AND deleted = 0", (nid,)
+            ).fetchone()
+            if not row:
+                return None
+
+            fields: dict[str, Any] = {}
+            if admin_path is not None:
+                clean_ap = sanitize_admin_path(admin_path)
+                if clean_ap and clean_ap != str(row["admin_path"] or ""):
+                    fields["admin_path"] = clean_ap
+            if wg_mode is not None and wg_mode in VALID_WG_MODES:
+                if wg_mode != str(row["wg_mode"] or "off"):
+                    fields["wg_mode"] = wg_mode
+            if wg_status is not None and wg_status in VALID_WG_STATUSES:
+                if wg_status != str(row["wg_status"] or "off"):
+                    fields["wg_status"] = wg_status
+            if wg_exit_ip is not None:
+                clean_ip = sanitize_ip_str(wg_exit_ip)
+                if clean_ip != str(row["wg_exit_ip"] or ""):
+                    fields["wg_exit_ip"] = clean_ip
+            if wg_exit_country is not None:
+                clean_cc = str(wg_exit_country).strip().upper()[:2]
+                if clean_cc != str(row["wg_exit_country"] or ""):
+                    fields["wg_exit_country"] = clean_cc
+
+            if not fields:
+                return dict(row)
+
+            fields["updated_at"] = self._next_ts(int(row["updated_at"]))
+            set_clause = ", ".join(f"{k} = ?" for k in fields)
+            with self._conn:
+                self._conn.execute(
+                    f"UPDATE nodes SET {set_clause} WHERE node_id = ?",
+                    (*fields.values(), nid),
+                )
+            return self.get_node(nid)
 
     def allocate_next_mesh_ip(self, subnet_prefix: str = "10.99.0.") -> str:
         """Pick the lowest free IP in subnet_prefix (from .2 to .250)."""
@@ -1769,6 +2076,579 @@ class MeshDB:
         return self.set_cluster_setting("dns_allow_auto", "1" if allow else "0")
 
     # ------------------------------------------------------------------
+    # Smart DNS Rule Groups (Cluster-Wide Catalog) & Per-Node 3-Way Modes
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_domain_json_list(raw_json: str | None) -> list[str]:
+        if not raw_json:
+            return []
+        try:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, list):
+                return []
+            out: list[str] = []
+            seen: set[str] = set()
+            for item in parsed:
+                try:
+                    d = normalize_domain_entry(str(item))
+                except ValueError:
+                    continue
+                if d and d not in seen:
+                    seen.add(d)
+                    out.append(d)
+            return out
+        except Exception:
+            return []
+
+    def _deserialize_rule_group(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        d["domains"] = self._decode_domain_json_list(d.get("domains_json"))
+        d["disabled_domains"] = self._decode_domain_json_list(d.get("disabled_domains_json"))
+        d["is_builtin"] = bool(int(d.get("is_builtin") or 0))
+        d["sort_order"] = int(d.get("sort_order") if d.get("sort_order") is not None else 100)
+        d["default_mode"] = sanitize_dns_mode(d.get("default_mode"), "proxy")
+        return d
+
+    def get_dns_rule_group(self, group_id: str) -> dict[str, Any] | None:
+        gid = (group_id or "").strip()
+        if not gid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dns_rule_groups WHERE group_id = ?", (gid,)
+            ).fetchone()
+            return self._deserialize_rule_group(row) if row else None
+
+    def list_dns_rule_groups(self, include_deleted: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            where_sql = "" if include_deleted else "WHERE deleted = 0"
+            rows = self._conn.execute(
+                f"SELECT * FROM dns_rule_groups {where_sql} "
+                "ORDER BY sort_order ASC, is_builtin DESC, name ASC, group_id ASC"
+            ).fetchall()
+            return [self._deserialize_rule_group(r) for r in rows]
+
+    def upsert_dns_rule_group(
+        self,
+        *,
+        group_id: str | None = None,
+        name: str,
+        description: str = "",
+        default_mode: str = "proxy",
+        domains: list[str] | None = None,
+        disabled_domains: list[str] | None = None,
+        is_builtin: int | bool = 0,
+        sort_order: int = 100,
+        updated_at: int | None = None,
+        deleted: int = 0,
+    ) -> dict[str, Any]:
+        gid = (group_id or "").strip() or f"grp-{secrets.token_hex(4)}"
+        if len(gid) > 64 or not re.match(r"^[A-Za-z0-9_:-]+$", gid):
+            raise ValueError(f"Некорректный идентификатор группы: {gid!r}")
+        clean_name = sanitize_note(name, max_len=80)
+        if not clean_name:
+            raise ValueError("Название группы не может быть пустым.")
+        clean_desc = sanitize_note(description, max_len=180)
+        clean_def_mode = sanitize_dns_mode(default_mode, "proxy")
+        dom_list = parse_domain_inputs(domains_list=domains or [])
+        dis_set = set(parse_domain_inputs(domains_list=disabled_domains or []))
+        dis_list = [d for d in dom_list if d in dis_set]
+        order_val = max(-9999, min(99999, int(sort_order)))
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT updated_at FROM dns_rule_groups WHERE group_id = ?", (gid,)
+            ).fetchone()
+            prev_ts = int(existing["updated_at"]) if existing else 0
+            ts = int(updated_at) if updated_at is not None else self._next_ts(prev_ts)
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO dns_rule_groups (
+                        group_id, name, description, default_mode,
+                        domains_json, disabled_domains_json,
+                        is_builtin, sort_order, updated_at, deleted
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        default_mode = excluded.default_mode,
+                        domains_json = excluded.domains_json,
+                        disabled_domains_json = excluded.disabled_domains_json,
+                        is_builtin = excluded.is_builtin,
+                        sort_order = excluded.sort_order,
+                        updated_at = excluded.updated_at,
+                        deleted = excluded.deleted
+                    """,
+                    (
+                        gid,
+                        clean_name,
+                        clean_desc,
+                        clean_def_mode,
+                        json.dumps(dom_list, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(dis_list, ensure_ascii=False, separators=(",", ":")),
+                        1 if int(is_builtin) else 0,
+                        order_val,
+                        ts,
+                        1 if int(deleted) else 0,
+                    ),
+                )
+            grp = self.get_dns_rule_group(gid)
+            assert grp is not None
+            return grp
+
+    def ensure_default_dns_rules(
+        self,
+        *,
+        state_dir: Path | None = None,
+        preset_path: Path | None = None,
+        restore_defaults: bool = False,
+    ) -> int:
+        """
+        Idempotently seed the 11 builtin groups from `config/presets/geo_domains.list` (`updated_at = 1`),
+        and perform one-time migration of `custom_geo_domains.list` / `excluded_geo_domains.list` when present.
+        When `restore_defaults=True`, restores all builtin groups & clears their `disabled_domains`
+        with a fresh LWW timestamp while preserving user-created groups.
+        """
+        builtin_groups = parse_builtin_geo_groups(preset_path)
+        changed = 0
+        with self._lock:
+            if not restore_defaults:
+                existing_cnt = self._conn.execute("SELECT COUNT(*) FROM dns_rule_groups").fetchone()[0]
+                if existing_cnt >= len(builtin_groups) and (
+                    state_dir is None or self.get_meta("dns_rules_migrated_v1") == "1"
+                ):
+                    return 0
+            with self._conn:
+                for item in builtin_groups:
+                    gid = str(item["group_id"])
+                    existing = self._conn.execute(
+                        "SELECT * FROM dns_rule_groups WHERE group_id = ?", (gid,)
+                    ).fetchone()
+                    if existing is None:
+                        self._conn.execute(
+                            """
+                            INSERT INTO dns_rule_groups (
+                                group_id, name, description, default_mode,
+                                domains_json, disabled_domains_json,
+                                is_builtin, sort_order, updated_at, deleted
+                            ) VALUES (?, ?, ?, ?, ?, '[]', 1, ?, 1, 0)
+                            """,
+                            (
+                                gid,
+                                str(item["name"]),
+                                str(item["description"]),
+                                str(item["default_mode"]),
+                                json.dumps(list(item["domains"]), ensure_ascii=False, separators=(",", ":")),
+                                int(item["sort_order"]),
+                            ),
+                        )
+                        changed += 1
+                    elif restore_defaults:
+                        cur_doms = self._decode_domain_json_list(existing["domains_json"])
+                        merged_doms = list(item["domains"])
+                        for d in cur_doms:
+                            if d not in merged_doms:
+                                merged_doms.append(d)
+                        ts = self._next_ts(int(existing["updated_at"]))
+                        self._conn.execute(
+                            """
+                            UPDATE dns_rule_groups SET
+                                name = ?, description = ?, default_mode = ?,
+                                domains_json = ?, disabled_domains_json = '[]',
+                                is_builtin = 1, sort_order = ?, updated_at = ?, deleted = 0
+                            WHERE group_id = ?
+                            """,
+                            (
+                                str(item["name"]),
+                                str(item["description"]),
+                                str(item["default_mode"]),
+                                json.dumps(merged_doms, ensure_ascii=False, separators=(",", ":")),
+                                int(item["sort_order"]),
+                                ts,
+                                gid,
+                            ),
+                        )
+                        changed += 1
+
+            # One-time migration of legacy custom_geo_domains.list & excluded_geo_domains.list
+            if state_dir is not None and not restore_defaults and self.get_meta("dns_rules_migrated_v1") != "1":
+                excl_file = state_dir / "excluded_geo_domains.list"
+                cust_file = state_dir / "custom_geo_domains.list"
+                has_legacy = excl_file.is_file() or cust_file.is_file()
+                if has_legacy:
+                    excl_doms: set[str] = set()
+                    if excl_file.is_file():
+                        for raw_line in excl_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            line = raw_line.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            try:
+                                excl_doms.add(normalize_domain_entry(line))
+                            except ValueError:
+                                pass
+
+                    if excl_doms:
+                        for grp in self.list_dns_rule_groups(include_deleted=False):
+                            if int(grp.get("updated_at") or 0) > 2:
+                                continue
+                            hit = [d for d in grp["domains"] if d in excl_doms]
+                            if hit:
+                                merged_dis = list(dict.fromkeys([*grp["disabled_domains"], *hit]))
+                                self.upsert_dns_rule_group(
+                                    group_id=grp["group_id"],
+                                    name=grp["name"],
+                                    description=grp["description"],
+                                    default_mode=grp["default_mode"],
+                                    domains=grp["domains"],
+                                    disabled_domains=merged_dis,
+                                    is_builtin=grp["is_builtin"],
+                                    sort_order=grp["sort_order"],
+                                    updated_at=2,
+                                )
+                                changed += 1
+
+                    if cust_file.is_file():
+                        all_known: set[str] = set()
+                        for grp in self.list_dns_rule_groups(include_deleted=False):
+                            all_known.update(grp["domains"])
+                        cust_doms: list[str] = []
+                        for raw_line in cust_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            line = raw_line.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            try:
+                                d = normalize_domain_entry(line)
+                            except ValueError:
+                                continue
+                            if d not in all_known and d not in cust_doms and d not in excl_doms:
+                                cust_doms.append(d)
+                        if cust_doms and self.get_dns_rule_group("custom_user") is None:
+                            self.upsert_dns_rule_group(
+                                group_id="custom_user",
+                                name="✨ Мои домены (пользовательские)",
+                                description="Домены, добавленные вручную на сервере",
+                                default_mode="proxy",
+                                domains=cust_doms,
+                                disabled_domains=[],
+                                is_builtin=0,
+                                sort_order=95,
+                                updated_at=2,
+                            )
+                            changed += 1
+                    self.set_meta("dns_rules_migrated_v1", "1")
+        return changed
+
+    def create_custom_dns_rule_group(
+        self,
+        *,
+        name: str,
+        description: str = "",
+        raw_domains: str = "",
+        domains: list[str] | None = None,
+        default_mode: str = "proxy",
+    ) -> dict[str, Any]:
+        parsed_doms = parse_domain_inputs(raw_domains=raw_domains, domains_list=domains)
+        with self._lock:
+            existing_groups = self.list_dns_rule_groups(include_deleted=False)
+            if parsed_doms:
+                owner_by_dom: dict[str, str] = {}
+                for g in existing_groups:
+                    for d in g["domains"]:
+                        owner_by_dom[d] = g["name"]
+                dups = [f"{d} (уже в «{owner_by_dom[d]}»)" for d in parsed_doms if d in owner_by_dom]
+                if dups:
+                    raise ValueError("Домен уже есть в другой группе: " + ", ".join(dups[:3]))
+            max_ord = max((int(g["sort_order"]) for g in existing_groups), default=200)
+            return self.upsert_dns_rule_group(
+                name=name,
+                description=description,
+                default_mode=default_mode,
+                domains=parsed_doms,
+                disabled_domains=[],
+                is_builtin=0,
+                sort_order=max_ord + 10,
+            )
+
+    def update_dns_rule_group_meta(
+        self,
+        group_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            grp = self.get_dns_rule_group(group_id)
+            if not grp or int(grp.get("deleted") or 0) != 0:
+                raise KeyError(f"Группа не найдена: {group_id}")
+            return self.upsert_dns_rule_group(
+                group_id=grp["group_id"],
+                name=name if name is not None else grp["name"],
+                description=description if description is not None else grp["description"],
+                default_mode=grp["default_mode"],
+                domains=grp["domains"],
+                disabled_domains=grp["disabled_domains"],
+                is_builtin=grp["is_builtin"],
+                sort_order=grp["sort_order"],
+            )
+
+    def delete_dns_rule_group(self, group_id: str) -> bool:
+        gid = (group_id or "").strip()
+        with self._lock:
+            grp = self.get_dns_rule_group(gid)
+            if not grp or int(grp.get("deleted") or 0) != 0:
+                return False
+            if grp["is_builtin"]:
+                raise ValueError("Системную группу пресета нельзя удалить — переведите её тумблер в «Без прокси».")
+            ts = self._next_ts(int(grp["updated_at"]))
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE dns_rule_groups SET deleted = 1, updated_at = ? WHERE group_id = ?",
+                    (ts, gid),
+                )
+            return True
+
+    def add_domains_to_group(
+        self,
+        group_id: str,
+        *,
+        raw_domains: str = "",
+        domains: list[str] | None = None,
+    ) -> dict[str, Any]:
+        new_doms = parse_domain_inputs(raw_domains=raw_domains, domains_list=domains)
+        if not new_doms:
+            raise ValueError("Введите хотя бы одно корректное доменное имя (например cursor.com).")
+        with self._lock:
+            target = self.get_dns_rule_group(group_id)
+            if not target or int(target.get("deleted") or 0) != 0:
+                raise KeyError(f"Группа не найдена: {group_id}")
+
+            other_owners: dict[str, str] = {}
+            for g in self.list_dns_rule_groups(include_deleted=False):
+                if g["group_id"] == target["group_id"]:
+                    continue
+                for d in g["domains"]:
+                    other_owners[d] = g["name"]
+
+            conflicts = [f"{d} (уже в «{other_owners[d]}»)" for d in new_doms if d in other_owners]
+            if conflicts:
+                raise ValueError("Домен уже числится в другой группе: " + ", ".join(conflicts[:3]))
+
+            merged_doms = list(target["domains"])
+            dis_set = set(target["disabled_domains"])
+            for d in new_doms:
+                if d not in merged_doms:
+                    merged_doms.append(d)
+                dis_set.discard(d)
+
+            return self.upsert_dns_rule_group(
+                group_id=target["group_id"],
+                name=target["name"],
+                description=target["description"],
+                default_mode=target["default_mode"],
+                domains=merged_doms,
+                disabled_domains=[d for d in merged_doms if d in dis_set],
+                is_builtin=target["is_builtin"],
+                sort_order=target["sort_order"],
+            )
+
+    def toggle_domain_in_group(
+        self,
+        group_id: str,
+        domain: str,
+        *,
+        disabled: bool = True,
+        remove: bool = False,
+    ) -> dict[str, Any]:
+        clean_dom = normalize_domain_entry(domain)
+        with self._lock:
+            target = self.get_dns_rule_group(group_id)
+            if not target or int(target.get("deleted") or 0) != 0:
+                raise KeyError(f"Группа не найдена: {group_id}")
+            cur_doms = list(target["domains"])
+            if clean_dom not in cur_doms:
+                raise KeyError(f"Домен {clean_dom} не найден в группе «{target['name']}».")
+
+            dis_set = set(target["disabled_domains"])
+            if remove:
+                # For builtin groups, confirm whether domain is part of builtin preset; if added by user, allow full removal
+                builtin_doms_by_id = {g["group_id"]: set(g["domains"]) for g in parse_builtin_geo_groups()}
+                is_preset_domain = clean_dom in builtin_doms_by_id.get(target["group_id"], set())
+                if is_preset_domain:
+                    dis_set.add(clean_dom)
+                else:
+                    cur_doms = [d for d in cur_doms if d != clean_dom]
+                    dis_set.discard(clean_dom)
+            else:
+                if disabled:
+                    dis_set.add(clean_dom)
+                else:
+                    dis_set.discard(clean_dom)
+
+            return self.upsert_dns_rule_group(
+                group_id=target["group_id"],
+                name=target["name"],
+                description=target["description"],
+                default_mode=target["default_mode"],
+                domains=cur_doms,
+                disabled_domains=[d for d in cur_doms if d in dis_set],
+                is_builtin=target["is_builtin"],
+                sort_order=target["sort_order"],
+            )
+
+    def get_all_node_dns_modes(self) -> dict[str, dict[str, str]]:
+        """Return `{group_id: {node_id: mode}}` for all active (non-deleted) per-node mode rows."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT node_id, group_id, mode FROM dns_node_modes WHERE deleted = 0"
+            ).fetchall()
+            out: dict[str, dict[str, str]] = {}
+            for r in rows:
+                gid = str(r["group_id"])
+                nid = str(r["node_id"])
+                out.setdefault(gid, {})[nid] = sanitize_dns_mode(r["mode"], "proxy")
+            return out
+
+    def get_node_dns_modes(self, node_id: str) -> dict[str, str]:
+        """Return effective `{group_id: mode}` for `node_id` across all non-deleted groups."""
+        nid = (node_id or "").strip()
+        with self._lock:
+            groups = self.list_dns_rule_groups(include_deleted=False)
+            overrides: dict[str, str] = {}
+            if nid:
+                rows = self._conn.execute(
+                    "SELECT group_id, mode FROM dns_node_modes WHERE node_id = ? AND deleted = 0",
+                    (nid,),
+                ).fetchall()
+                overrides = {str(r["group_id"]): sanitize_dns_mode(r["mode"], "proxy") for r in rows}
+            return {
+                g["group_id"]: overrides.get(g["group_id"], g["default_mode"])
+                for g in groups
+            }
+
+    def set_node_dns_modes(self, node_id: str, modes: dict[str, str]) -> int:
+        """Atomically update one or more 3-way group modes (`direct|proxy|wg`) for `node_id`."""
+        nid = (node_id or "").strip()
+        if not nid:
+            raise ValueError("node_id is required")
+        applied = 0
+        with self._lock:
+            valid_gids = {g["group_id"] for g in self.list_dns_rule_groups(include_deleted=False)}
+            with self._conn:
+                for raw_gid, raw_mode in (modes or {}).items():
+                    gid = str(raw_gid or "").strip()
+                    if gid not in valid_gids:
+                        continue
+                    clean_mode = sanitize_dns_mode(raw_mode)
+                    existing = self._conn.execute(
+                        "SELECT mode, updated_at, deleted FROM dns_node_modes WHERE node_id = ? AND group_id = ?",
+                        (nid, gid),
+                    ).fetchone()
+                    if (
+                        existing is not None
+                        and int(existing["deleted"]) == 0
+                        and str(existing["mode"]) == clean_mode
+                    ):
+                        continue
+                    prev_ts = int(existing["updated_at"]) if existing else 0
+                    ts = self._next_ts(prev_ts)
+                    self._conn.execute(
+                        """
+                        INSERT INTO dns_node_modes (node_id, group_id, mode, updated_at, deleted)
+                        VALUES (?, ?, ?, ?, 0)
+                        ON CONFLICT(node_id, group_id) DO UPDATE SET
+                            mode = excluded.mode,
+                            updated_at = excluded.updated_at,
+                            deleted = 0
+                        """,
+                        (nid, gid, clean_mode, ts),
+                    )
+                    applied += 1
+        return applied
+
+    def copy_node_dns_modes(self, source_node_id: str, target_node_id: str) -> int:
+        src = (source_node_id or "").strip()
+        dst = (target_node_id or "").strip()
+        if not src or not dst or src == dst:
+            raise ValueError("Выберите другую ноду кластера в качестве источника маршрутов.")
+        with self._lock:
+            if not self.get_node(src):
+                raise KeyError(f"Исходная нода не найдена: {src}")
+            src_modes = self.get_node_dns_modes(src)
+            return self.set_node_dns_modes(dst, src_modes)
+
+    def compile_effective_node_routing(
+        self,
+        node_id: str,
+        *,
+        wg_tunnel_active: bool = True,
+    ) -> dict[str, list[str]]:
+        """
+        Compile a node's effective domain routing sets:
+        - `wg_domains`: active domains routed into `10.200.99.2:14443` (`netns combain-warp`), sorted by specificity.
+          When `wg_tunnel_active=False` (tunnel off or Fail-Open degraded), `wg`-mode groups gracefully
+          fall back into `proxy_domains` so Smart DNS never blackholes user traffic!
+        - `proxy_domains`: active domains routed directly via the node's own IP (`*:443` / cascade), sorted by specificity.
+        - `all_rewritten_domains`: union (`wg_domains + proxy_domains`) written into AdGuard Home `$dnsrewrite`.
+        - `direct_exception_domains`: domains in `direct` groups or `disabled_domains` that are subdomains of an
+          active rewritten parent domain, emitted as `@@||sub.domain^$dnsrewrite` in AdGuard Home.
+        """
+        with self._lock:
+            groups = self.list_dns_rule_groups(include_deleted=False)
+            modes = self.get_node_dns_modes(node_id)
+
+        domain_mode: dict[str, str] = {}
+        explicitly_direct: set[str] = set()
+
+        for grp in groups:
+            gid = grp["group_id"]
+            eff_mode = modes.get(gid, grp["default_mode"])
+            dis_set = set(grp["disabled_domains"])
+            for dom in grp["domains"]:
+                if dom in dis_set or eff_mode == "direct":
+                    explicitly_direct.add(dom)
+                    continue
+                # Precedence if same domain ever appears twice: wg > proxy
+                prev = domain_mode.get(dom)
+                if prev == "wg":
+                    continue
+                domain_mode[dom] = "wg" if eff_mode == "wg" else "proxy"
+
+        # Any domain actively rewritten cannot simultaneously be direct
+        explicitly_direct -= set(domain_mode.keys())
+
+        wg_doms: list[str] = []
+        proxy_doms: list[str] = []
+        for dom, m in domain_mode.items():
+            if m == "wg" and wg_tunnel_active:
+                wg_doms.append(dom)
+            else:
+                proxy_doms.append(dom)
+
+        wg_doms.sort(key=domain_specificity_key)
+        proxy_doms.sort(key=domain_specificity_key)
+        all_rewritten = sorted(domain_mode.keys(), key=domain_specificity_key)
+        rewritten_set = set(all_rewritten)
+
+        # Detect direct subdomains covered by a broader rewritten parent domain (e.g. `foo.google.com` vs `google.com`)
+        direct_exceptions: list[str] = []
+        for d_dom in sorted(explicitly_direct, key=domain_specificity_key):
+            parts = d_dom.split(".")
+            for i in range(1, len(parts) - 1):
+                parent = ".".join(parts[i:])
+                if parent in rewritten_set:
+                    direct_exceptions.append(d_dom)
+                    break
+
+        return {
+            "wg_domains": wg_doms,
+            "proxy_domains": proxy_doms,
+            "all_rewritten_domains": all_rewritten,
+            "direct_exception_domains": direct_exceptions,
+        }
+
+    # ------------------------------------------------------------------
     # LWW Delta Export & Idempotent Merge
     # ------------------------------------------------------------------
 
@@ -1812,6 +2692,20 @@ class MeshDB:
                     (since,),
                 ).fetchall()
             ]
+            rule_groups = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"SELECT * FROM dns_rule_groups WHERE updated_at {op} ? ORDER BY updated_at ASC",
+                    (since,),
+                ).fetchall()
+            ]
+            node_modes = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"SELECT * FROM dns_node_modes WHERE updated_at {op} ? ORDER BY updated_at ASC",
+                    (since,),
+                ).fetchall()
+            ]
         return {
             "exported_at": now_ms(),
             "nodes": nodes,
@@ -1819,11 +2713,14 @@ class MeshDB:
             "user_devices": devices,
             "external_dns": ext_dns,
             "cluster_settings": c_settings,
+            "dns_rule_groups": rule_groups,
+            "dns_node_modes": node_modes,
         }
 
     def merge_delta(self, payload: dict[str, Any]) -> dict[str, int]:
         """
-        Idempotent LWW merge of incoming delta (`nodes`, `users`, `user_devices`, `external_dns`, `cluster_settings`).
+        Idempotent LWW merge of incoming delta (`nodes`, `users`, `user_devices`, `external_dns`,
+        `cluster_settings`, `dns_rule_groups`, `dns_node_modes`).
         Higher `updated_at` wins; on exact tie, `deleted=1` (tombstone) wins deterministically.
         """
         nodes_in = payload.get("nodes") or []
@@ -1831,6 +2728,8 @@ class MeshDB:
         devices_in = payload.get("user_devices") or []
         ext_dns_in = payload.get("external_dns") or []
         c_settings_in = payload.get("cluster_settings") or []
+        rule_groups_in = payload.get("dns_rule_groups") or []
+        node_modes_in = payload.get("dns_node_modes") or []
 
         stats = {
             "nodes_applied": 0,
@@ -1838,6 +2737,8 @@ class MeshDB:
             "devices_applied": 0,
             "external_dns_applied": 0,
             "cluster_settings_applied": 0,
+            "dns_rule_groups_applied": 0,
+            "dns_node_modes_applied": 0,
         }
 
         with self._lock:
@@ -1857,6 +2758,12 @@ class MeshDB:
                 for item in c_settings_in:
                     if self._merge_cluster_setting(item):
                         stats["cluster_settings_applied"] += 1
+                for item in rule_groups_in:
+                    if self._merge_dns_rule_group(item):
+                        stats["dns_rule_groups_applied"] += 1
+                for item in node_modes_in:
+                    if self._merge_dns_node_mode(item):
+                        stats["dns_node_modes_applied"] += 1
         return stats
 
     def _should_apply_lww(
@@ -1909,6 +2816,19 @@ class MeshDB:
             if "is_cdn" in item and item["is_cdn"] is not None
             else 0
         )
+        in_admin_path = sanitize_admin_path(str(item.get("admin_path") or ""))
+        in_wg_mode = (
+            str(item["wg_mode"])
+            if item.get("wg_mode") in VALID_WG_MODES
+            else "off"
+        )
+        in_wg_status = (
+            str(item["wg_status"])
+            if item.get("wg_status") in VALID_WG_STATUSES
+            else "off"
+        )
+        in_wg_exit_ip = sanitize_ip_str(str(item.get("wg_exit_ip") or ""))
+        in_wg_exit_cc = str(item.get("wg_exit_country") or "").strip().upper()[:2]
 
         existing = self._conn.execute(
             "SELECT * FROM nodes WHERE node_id = ?", (nid,)
@@ -1923,8 +2843,9 @@ class MeshDB:
                     xhttp_path, ws_path, vless_pub_key, awg_port, wg_pubkey, wg_port,
                     ip_spki_pin, custom_dot_port, dns_capable,
                     dns_hidden, dns_sort_order, dns_description, is_cdn,
+                    admin_path, wg_mode, wg_status, wg_exit_ip, wg_exit_country,
                     status, last_seen, updated_at, deleted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     nid,
@@ -1950,6 +2871,11 @@ class MeshDB:
                     in_sort_order,
                     in_dns_desc,
                     in_is_cdn,
+                    in_admin_path,
+                    in_wg_mode,
+                    in_wg_status,
+                    in_wg_exit_ip,
+                    in_wg_exit_cc,
                     in_status,
                     in_seen or now_ms(),
                     in_ts,
@@ -2008,6 +2934,27 @@ class MeshDB:
             if "is_cdn" in item and item["is_cdn"] is not None
             else int(existing["is_cdn"])
         )
+        merged_admin_path = in_admin_path or str(existing["admin_path"] or "")
+        merged_wg_mode = (
+            in_wg_mode
+            if "wg_mode" in item and item["wg_mode"] in VALID_WG_MODES
+            else str(existing["wg_mode"] or "off")
+        )
+        merged_wg_status = (
+            in_wg_status
+            if "wg_status" in item and item["wg_status"] in VALID_WG_STATUSES
+            else str(existing["wg_status"] or "off")
+        )
+        merged_wg_exit_ip = (
+            in_wg_exit_ip
+            if "wg_exit_ip" in item and item["wg_exit_ip"] is not None
+            else str(existing["wg_exit_ip"] or "")
+        )
+        merged_wg_exit_cc = (
+            in_wg_exit_cc
+            if "wg_exit_country" in item and item["wg_exit_country"] is not None
+            else str(existing["wg_exit_country"] or "")
+        )
 
         self._conn.execute(
             """
@@ -2018,6 +2965,7 @@ class MeshDB:
                 awg_port = ?, wg_pubkey = ?, wg_port = ?,
                 ip_spki_pin = ?, custom_dot_port = ?, dns_capable = ?,
                 dns_hidden = ?, dns_sort_order = ?, dns_description = ?, is_cdn = ?,
+                admin_path = ?, wg_mode = ?, wg_status = ?, wg_exit_ip = ?, wg_exit_country = ?,
                 status = ?, last_seen = ?,
                 updated_at = ?, deleted = ?
             WHERE node_id = ?
@@ -2045,12 +2993,112 @@ class MeshDB:
                 merged_sort_order,
                 merged_dns_desc,
                 merged_is_cdn,
+                merged_admin_path,
+                merged_wg_mode,
+                merged_wg_status,
+                merged_wg_exit_ip,
+                merged_wg_exit_cc,
                 merged_status,
                 merged_seen,
                 in_ts,
                 in_del,
                 nid,
             ),
+        )
+        return True
+
+    def _merge_dns_rule_group(self, item: dict[str, Any]) -> bool:
+        gid = str(item.get("group_id") or "").strip()
+        if not gid or len(gid) > 64 or not re.match(r"^[A-Za-z0-9_:-]+$", gid):
+            return False
+        in_ts = int(item.get("updated_at") or 0)
+        in_del = 1 if int(item.get("deleted") or 0) else 0
+
+        existing = self._conn.execute(
+            "SELECT updated_at, deleted FROM dns_rule_groups WHERE group_id = ?", (gid,)
+        ).fetchone()
+        if existing is not None and not self._should_apply_lww(
+            int(existing["updated_at"]), int(existing["deleted"]), in_ts, in_del
+        ):
+            return False
+
+        clean_name = sanitize_note(str(item.get("name") or ""), max_len=80) or gid
+        clean_desc = sanitize_note(str(item.get("description") or ""), max_len=180)
+        try:
+            clean_mode = sanitize_dns_mode(str(item.get("default_mode") or "proxy"), "proxy")
+        except ValueError:
+            clean_mode = "proxy"
+        doms = self._decode_domain_json_list(str(item.get("domains_json") or "[]"))
+        dis_set = set(self._decode_domain_json_list(str(item.get("disabled_domains_json") or "[]")))
+        dis_doms = [d for d in doms if d in dis_set]
+        is_builtin_val = 1 if int(item.get("is_builtin") or 0) else 0
+        order_val = max(-9999, min(99999, int(item.get("sort_order") if item.get("sort_order") is not None else 100)))
+
+        self._conn.execute(
+            """
+            INSERT INTO dns_rule_groups (
+                group_id, name, description, default_mode,
+                domains_json, disabled_domains_json,
+                is_builtin, sort_order, updated_at, deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(group_id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                default_mode = excluded.default_mode,
+                domains_json = excluded.domains_json,
+                disabled_domains_json = excluded.disabled_domains_json,
+                is_builtin = excluded.is_builtin,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at,
+                deleted = excluded.deleted
+            """,
+            (
+                gid,
+                clean_name,
+                clean_desc,
+                clean_mode,
+                json.dumps(doms, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(dis_doms, ensure_ascii=False, separators=(",", ":")),
+                is_builtin_val,
+                order_val,
+                in_ts,
+                in_del,
+            ),
+        )
+        return True
+
+    def _merge_dns_node_mode(self, item: dict[str, Any]) -> bool:
+        nid = str(item.get("node_id") or "").strip()
+        gid = str(item.get("group_id") or "").strip()
+        if not nid or not gid or len(nid) > 96 or len(gid) > 64:
+            return False
+        try:
+            clean_mode = sanitize_dns_mode(str(item.get("mode") or "proxy"))
+        except ValueError:
+            return False
+
+        in_ts = int(item.get("updated_at") or 0)
+        in_del = 1 if int(item.get("deleted") or 0) else 0
+
+        existing = self._conn.execute(
+            "SELECT updated_at, deleted FROM dns_node_modes WHERE node_id = ? AND group_id = ?",
+            (nid, gid),
+        ).fetchone()
+        if existing is not None and not self._should_apply_lww(
+            int(existing["updated_at"]), int(existing["deleted"]), in_ts, in_del
+        ):
+            return False
+
+        self._conn.execute(
+            """
+            INSERT INTO dns_node_modes (node_id, group_id, mode, updated_at, deleted)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(node_id, group_id) DO UPDATE SET
+                mode = excluded.mode,
+                updated_at = excluded.updated_at,
+                deleted = excluded.deleted
+            """,
+            (nid, gid, clean_mode, in_ts, in_del),
         )
         return True
 

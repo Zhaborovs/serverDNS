@@ -38,6 +38,9 @@ ${SYNTH_IP_AUTH_RULES}
     # 4. Домены белых списков (маскировка VLESS-Reality) -> Xray Reality
 ${WHITELIST_SNI_RULES}
 
-    # 5. Домены обхода геоблокировок -> прозрачный проброс наружу (или каскадом на exit-ноду)
+    # 5. Домены в режиме «Байпас WG» -> изолированный sniproxy-warp внутри ip netns combain-warp (сырой TLS ClientHello)
+${WARP_DOMAIN_RULES}
+
+    # 6. Домены в режиме «Прокси-адрес» -> прозрачный проброс наружу (или каскадом на exit-ноду)
 ${GEO_DOMAIN_RULES}
 }

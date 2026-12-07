@@ -21,6 +21,8 @@
     --amber-bg: rgba(245,158,11,0.15);
     --red: #ef4444;
     --red-bg: rgba(239,68,68,0.15);
+    --purple: #8b5cf6;
+    --purple-bg: rgba(139,92,246,0.22);
     --radius: 12px;
   }
   * { box-sizing: border-box; }
@@ -190,6 +192,370 @@
   }
   .dev-meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
 
+  /* Interactive Topbar Node Pills (SSO Switcher) */
+  .node-pill.current {
+    background: rgba(59,130,246,0.16);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .node-pill.jumpable {
+    color: var(--text);
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.15s, border-color 0.15s, transform 0.1s;
+  }
+  .node-pill.jumpable:hover {
+    background: #222d42;
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .node-pill.jumpable:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+  .cc-tag {
+    display: inline-block;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+  }
+  .here-tag {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #93c5fd;
+    padding-left: 2px;
+  }
+  .jump-arrow {
+    font-size: 12px;
+    color: #93c5fd;
+    font-weight: 700;
+  }
+  .wg-dot-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--purple-bg);
+    color: #ddd6fe;
+  }
+  .tab-dirty-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    box-shadow: 0 0 6px var(--amber);
+  }
+
+  /* Tab 3: WG Tunnel Card & DNS Routing Rules */
+  .b-wg { background: var(--purple-bg); color: #ddd6fe; }
+  .b-muted { background: #1c2434; color: var(--muted); }
+  .btn-wg {
+    background: var(--purple);
+    border-color: var(--purple);
+    color: #fff;
+    font-weight: 700;
+  }
+  .btn-wg:hover {
+    background: #7c3aed;
+    border-color: #7c3aed;
+  }
+  .wg-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .wg-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14.5px;
+  }
+  .wg-drawer {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .wg-src-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .wg-textarea {
+    width: 100%;
+    background: #0d121c;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.45;
+    resize: vertical;
+    outline: none;
+  }
+  .wg-textarea:focus { border-color: var(--accent); }
+
+  /* Sticky Unsaved Changes & Jump Guard Bars */
+  .dirty-bar {
+    position: sticky;
+    top: 10px;
+    z-index: 40;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    border-radius: var(--radius);
+    background: #172135;
+    border: 1px solid var(--accent);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+  }
+  .dirty-bar.warn-guard {
+    border-color: var(--amber);
+    background: #231d12;
+  }
+
+  /* 3-Position Segmented Route Switch */
+  .route-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: #0b0f17;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 3px;
+    flex-shrink: 0;
+  }
+  .route-seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+    white-space: nowrap;
+  }
+  .route-seg-btn:hover {
+    color: var(--text);
+    background: rgba(255,255,255,0.04);
+  }
+  .route-seg-btn.active-direct {
+    background: #252f42;
+    border-color: #475569;
+    color: #f1f5f9;
+  }
+  .route-seg-btn.active-proxy {
+    background: rgba(59,130,246,0.22);
+    border-color: var(--accent);
+    color: #bfdbfe;
+  }
+  .route-seg-btn.active-wg {
+    background: rgba(139,92,246,0.25);
+    border-color: var(--purple);
+    color: #ede9fe;
+  }
+  .seg-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .seg-dot.d-direct { background: #94a3b8; }
+  .seg-dot.d-proxy { background: #3b82f6; }
+  .seg-dot.d-wg { background: #a78bfa; }
+
+  /* Rule Group Cards */
+  .rules-list {
+    display: flex;
+    flex-direction: column;
+  }
+  .rule-group-card {
+    border-bottom: 1px solid var(--border);
+    border-left: 3px solid transparent;
+    transition: background 0.12s;
+  }
+  .rule-group-card:last-child { border-bottom: none; }
+  .rule-group-card.mode-direct { border-left-color: #475569; }
+  .rule-group-card.mode-proxy { border-left-color: var(--accent); }
+  .rule-group-card.mode-wg { border-left-color: var(--purple); }
+  .rule-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 13px 16px;
+  }
+  .rule-group-head:hover { background: rgba(255,255,255,0.018); }
+  .rule-group-info {
+    flex: 1;
+    min-width: 220px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .rule-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .rule-chevron {
+    display: inline-block;
+    width: 14px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .rule-name {
+    font-weight: 700;
+    font-size: 14px;
+    color: var(--text);
+  }
+  .rule-preview {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 3px;
+    padding-left: 22px;
+  }
+  .peer-modes-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 5px;
+    padding-left: 22px;
+  }
+  .peer-mode-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .rule-group-drawer {
+    background: #0d121c;
+    border-top: 1px solid rgba(38,49,69,0.7);
+    padding: 12px 18px 14px 38px;
+  }
+  .drawer-top-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .dom-cloud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 11px;
+  }
+  .dom-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    color: var(--text);
+  }
+  .dom-chip.disabled {
+    opacity: 0.58;
+    background: #0b0f17;
+    border-style: dashed;
+  }
+  .dom-chip.disabled .dom-text {
+    text-decoration: line-through;
+    color: var(--muted);
+  }
+  .dom-chip.dom-match {
+    border-color: var(--amber);
+    box-shadow: 0 0 0 1px rgba(245,158,11,0.35);
+  }
+  .dom-act-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1;
+    padding: 1px 3px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .dom-act-btn:hover {
+    color: #fff;
+    background: rgba(255,255,255,0.1);
+  }
+  .dom-act-btn.danger:hover {
+    color: var(--red);
+    background: var(--red-bg);
+  }
+  .dom-add-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    max-width: 640px;
+  }
+  .dom-add-row input[type="text"] {
+    flex: 1;
+    min-width: 220px;
+  }
+  .new-group-box {
+    padding: 14px 18px;
+    background: #0f1522;
+    border-bottom: 1px solid var(--border);
+  }
+  .new-group-grid {
+    display: grid;
+    grid-template-columns: minmax(200px, 1.2fr) minmax(200px, 1.3fr) auto;
+    gap: 10px;
+    align-items: end;
+    margin-bottom: 10px;
+  }
+  @media (max-width: 860px) {
+    .rule-group-head {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .route-seg {
+      width: 100%;
+    }
+    .route-seg-btn {
+      flex: 1;
+    }
+    .rule-group-drawer {
+      padding-left: 16px;
+    }
+    .new-group-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   /* Toast */
   .toast {
     position: fixed; bottom: 22px; right: 22px; z-index: 999;
@@ -234,10 +600,27 @@
     </div>
   </div>
 
+  <!-- Защита от потери несохранённых тумблеров при переходе на другую ноду -->
+  <div id="pendingJumpBanner" class="dirty-bar warn-guard hidden">
+    <div>
+      <div id="pendingJumpText" style="font-weight:700;font-size:13.5px">Есть несохранённые изменения маршрутов на этом сервере.</div>
+      <div class="section-sub">Сохранить положения тумблеров перед переходом в админку выбранной ноды?</div>
+    </div>
+    <div class="actions-row">
+      <button id="jumpSaveAndGoBtn" class="btn btn-sm btn-primary" type="button">🚀 Сохранить и перейти ↗</button>
+      <button id="jumpDiscardAndGoBtn" class="btn btn-sm" type="button">Перейти без сохранения</button>
+      <button id="jumpCancelBtn" class="btn btn-sm" type="button">Остаться</button>
+    </div>
+  </div>
+
   <!-- Переключатель разделов -->
   <div class="nav-tabs">
     <button id="tabUsersBtn" class="nav-tab active" type="button">👥 Пользователи и доступы</button>
-    <button id="tabDnsBtn" class="nav-tab" type="button">🌐 Управление DNS-списком</button>
+    <button id="tabDnsBtn" class="nav-tab" type="button">🌐 Серверы и локации DNS</button>
+    <button id="tabRulesBtn" class="nav-tab" type="button">
+      <span>🛡 Правила и маршруты DNS</span>
+      <span id="rulesTabDirtyDot" class="tab-dirty-dot hidden" title="Есть несохранённые изменения тумблеров"></span>
+    </button>
   </div>
 
   <!-- Вкладка 1: Пользователи -->
@@ -424,6 +807,169 @@
       </div>
     </div>
   </div>
+
+  <!-- Вкладка 3: Правила и маршруты DNS (3-позиционный тумблер + Байпас WG) -->
+  <div id="rulesTabView" class="hidden">
+    <!-- Предупреждение для транзитной ноды ru_relay -->
+    <div id="rulesRelayNotice" class="quick-card hidden" style="border-color:var(--amber)">
+      <div style="font-weight:700;font-size:14px;color:var(--amber)">Транзитный РФ-релей (ru_relay)</div>
+      <div class="section-sub" style="margin-top:4px">
+        Выходные маршруты Smart DNS и WireGuard/WARP-туннели применяются на зарубежных exit-серверах. Нажмите на нужную зарубежную ноду в верхней панели (↗), чтобы настроить её тумблеры. Состав групп и доменов ниже общий для всего кластера — его можно редактировать с любого сервера.
+      </div>
+    </div>
+
+    <!-- Блок А: Карточка выходного туннеля «Байпас WG» текущего сервера -->
+    <div id="wgTunnelCard" class="quick-card">
+      <div class="wg-head">
+        <div>
+          <div class="wg-title-row">
+            <span>🟣 Туннель «Байпас WG»</span>
+            <span id="wgNodeNamePill" class="host-pill"></span>
+            <span id="wgStatusBadge" class="badge b-muted">⚪ Выключен</span>
+          </div>
+          <div id="wgStatusMeta" class="section-sub" style="margin-top:4px">
+            Позволяет выводить отдельные группы доменов (например Google Gemini при проблемном RIPE GeoIP) через Cloudflare WARP или внешний WireGuard без влияния на остальные сервисы.
+          </div>
+        </div>
+        <div class="actions-row">
+          <button id="wgQuickWarpBtn" class="btn btn-sm btn-wg" type="button">⚡ Включить авто-WARP в 1 клик</button>
+          <button id="wgCheckBtn" class="btn btn-sm hidden" type="button">🩺 Проверить выход</button>
+          <button id="wgConfigToggleBtn" class="btn btn-sm" type="button">⚙️ Настроить / Свой WG .conf ▾</button>
+          <button id="wgDisableBtn" class="btn btn-sm btn-danger hidden" type="button">Отключить</button>
+        </div>
+      </div>
+
+      <!-- Раскрывающийся отсек выбора источника WG (Авто-WARP или Свой .conf) -->
+      <div id="wgConfigDrawer" class="wg-drawer hidden">
+        <div class="wg-src-tabs">
+          <button id="wgTabWarpBtn" class="btn btn-sm btn-accent" type="button">☁️ Авто Cloudflare WARP</button>
+          <button id="wgTabCustomBtn" class="btn btn-sm" type="button">📄 Свой WireGuard .conf</button>
+        </div>
+
+        <!-- Вкладка 1: Cloudflare WARP -->
+        <div id="wgPaneWarp">
+          <div class="section-sub" style="margin-bottom:10px">
+            Сервер автоматически зарегистрирует бесплатный профиль Cloudflare WARP и поднимет изолированный сетевой неймспейс <span class="mono-url">combain-warp</span> (MTU 1280). При сбое связи срабатывает Fail-Open на прямой IP ноды.
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:680px">
+            <div style="flex:1;min-width:240px">
+              <span class="mini-label">Ключ лицензии WARP+ (необязательно — оставьте пустым для бесплатного WARP)</span>
+              <input id="wgWarpLicenseInput" type="text" spellcheck="false" placeholder="напр. xxxxxxxx-xxxxxxxx-xxxxxxxx">
+            </div>
+            <button id="wgApplyWarpBtn" class="btn btn-wg" type="button">⚡ Подключить Cloudflare WARP</button>
+          </div>
+        </div>
+
+        <!-- Вкладка 2: Свой WireGuard .conf -->
+        <div id="wgPaneCustom" class="hidden">
+          <div class="section-sub" style="margin-bottom:8px">
+            Вставьте стандартный клиентский конфиг WireGuard (<span class="mono-url">[Interface]</span> и <span class="mono-url">[Peer]</span>) от любого внешнего VPS или провайдера. Директивы <span class="mono-url">PreUp/PostUp</span> игнорируются в целях безопасности; приватный ключ хранится только на сервере.
+          </div>
+          <div id="wgSavedConfHint" class="badge b-ok hidden" style="margin-bottom:8px"></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+            <span class="mini-label" style="margin-bottom:0">Содержимое файла WireGuard (.conf)</span>
+            <label class="btn btn-sm" style="cursor:pointer">
+              <span>📂 Загрузить из файла .conf</span>
+              <input id="wgConfFileInput" class="hidden" type="file" accept=".conf,.txt">
+            </label>
+          </div>
+          <textarea id="wgCustomConfTextarea" class="wg-textarea" rows="7" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.x.x.x/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 185.x.x.x:51820"></textarea>
+          <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+            <button id="wgApplyCustomBtn" class="btn btn-accent" type="button">💾 Сохранить конфиг и поднять WG</button>
+          </div>
+        </div>
+
+        <div id="wgActionErr" class="err-msg" style="min-height:0"></div>
+      </div>
+    </div>
+
+    <!-- Прилипающая плашка несохранённых переключений 3-позиционного тумблера -->
+    <div id="rulesDirtyBar" class="dirty-bar hidden">
+      <div>
+        <div id="rulesDirtyTitle" style="font-weight:700;font-size:13.5px">Есть несохранённые переключения маршрутов</div>
+        <div id="rulesDirtySub" class="section-sub">Нажмите «Применить», чтобы атомарно обновить правила AdGuard Home и SNIProxy без обрыва соединений.</div>
+      </div>
+      <div class="actions-row">
+        <button id="rulesDiscardModesBtn" class="btn btn-sm" type="button">Отменить</button>
+        <button id="rulesSaveWithWarpBtn" class="btn btn-sm btn-wg hidden" type="button">⚡ Включить авто-WARP и применить</button>
+        <button id="rulesSaveModesBtn" class="btn btn-sm btn-primary" type="button">🚀 Сохранить и применить</button>
+      </div>
+    </div>
+
+    <!-- Блок Б: Каталог направлений и 3-позиционные тумблеры -->
+    <div class="table-card">
+      <div class="section-head">
+        <div>
+          <div class="section-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span>Маршруты обхода Smart DNS по направлениям</span>
+            <span id="rulesLocalServerBadge" class="badge b-cdn"></span>
+          </div>
+          <div class="section-sub">
+            Список групп и доменов единый для всего кластера, а положение тумблеров (<b>Без прокси</b> / <b>Прокси-адрес</b> / <b>Байпас WG</b>) настраивается индивидуально для каждого сервера.
+          </div>
+        </div>
+        <div class="actions-row" style="align-items:center">
+          <div id="copyFromNodeWrap" class="code-row hidden" style="align-items:center">
+            <select id="copySourceNodeSelect" class="input-compact" style="width:auto;min-width:145px"></select>
+            <button id="copyFromNodeBtn" class="btn btn-sm" type="button" title="Скопировать положения всех тумблеров с выбранной ноды на этот сервер">📋 Скопировать с ноды</button>
+          </div>
+          <button id="newRuleGroupToggleBtn" class="btn btn-sm btn-accent" type="button">+ Новая группа</button>
+          <button id="resetRuleDefaultsBtn" class="btn btn-sm" type="button" title="Восстановить стандартные группы и включённые домены из базового пресета (свои группы сохранятся)">↺ Стандартные пресеты</button>
+        </div>
+      </div>
+
+      <!-- Встроенная карточка создания новой группы направлений -->
+      <div id="newGroupFormCard" class="new-group-box hidden">
+        <div class="quick-title" style="margin-bottom:8px">
+          <span>➕ Новая группа доменов (синхронизируется на все серверы кластера)</span>
+        </div>
+        <div class="new-group-grid">
+          <div>
+            <span class="mini-label">Название направления *</span>
+            <input id="newGroupNameInput" type="text" placeholder="напр. Cursor &amp; Windsurf IDE">
+          </div>
+          <div>
+            <span class="mini-label">Краткое описание (необязательно)</span>
+            <input id="newGroupDescInput" type="text" placeholder="напр. Рабочие AI-редакторы кода">
+          </div>
+          <div>
+            <span class="mini-label">Режим на этом сервере</span>
+            <div id="newGroupModeSeg" class="route-seg">
+              <button class="route-seg-btn" data-mode="direct" type="button"><span class="seg-dot d-direct"></span><span>Без прокси</span></button>
+              <button class="route-seg-btn active-proxy" data-mode="proxy" type="button"><span class="seg-dot d-proxy"></span><span>Прокси-адрес</span></button>
+              <button class="route-seg-btn" data-mode="wg" type="button"><span class="seg-dot d-wg"></span><span>Байпас WG</span></button>
+            </div>
+          </div>
+        </div>
+        <div style="margin-bottom:10px">
+          <span class="mini-label">Список базовых доменов (через пробел, запятую или с новой строки — поддомены включаются автоматически)</span>
+          <textarea id="newGroupDomainsInput" class="wg-textarea" rows="3" spellcheck="false" placeholder="cursor.com, cursor.sh, windsurf.com"></textarea>
+        </div>
+        <div class="actions-row">
+          <button id="createGroupSubmitBtn" class="btn btn-primary btn-sm" type="button">✓ Создать группу</button>
+          <button id="createGroupCancelBtn" class="btn btn-sm" type="button">Отмена</button>
+        </div>
+        <div id="newGroupErr" class="err-msg" style="min-height:0"></div>
+      </div>
+
+      <!-- Поиск по доменам/группам и быстрые фильтры режимов -->
+      <div class="table-toolbar">
+        <div class="code-row" style="flex:1;min-width:240px;max-width:440px">
+          <input id="rulesSearchInput" type="text" placeholder="Поиск по направлению или домену (напр. gemini, antigravity, spotify, 2ip)...">
+          <button id="rulesSearchClearBtn" class="btn btn-sm hidden" type="button" title="Очистить поиск">×</button>
+        </div>
+        <div id="rulesFilterChips" class="chip-group" style="flex-wrap:wrap">
+          <button class="chip active" data-filter="all" type="button">Все</button>
+          <button class="chip" data-filter="direct" type="button">⚪ Без прокси</button>
+          <button class="chip" data-filter="proxy" type="button">🔵 Прокси-адрес</button>
+          <button class="chip" data-filter="wg" type="button">🟣 Байпас WG</button>
+        </div>
+      </div>
+
+      <!-- Список карточек групп направлений -->
+      <div id="rulesGroupsList" class="rules-list"></div>
+    </div>
+  </div>
 </div>
 
 <div id="toast" class="toast hidden"></div>
@@ -444,6 +990,36 @@
   var selectedMaxDevices = 3;
   var selectedDays = 0;
   var toastTimer = null;
+
+  // Вкладка и состояние маршрутов Smart DNS / Байпас WG
+  var currentTab = "users";
+  var wgLocal = {
+    supported: true,
+    role: "exit",
+    mode: "off",
+    status: "off",
+    exit_ip: "",
+    exit_country: "",
+    warp_plus: false,
+    endpoint: "",
+    last_error: "",
+    has_custom_conf: false
+  };
+  var dnsRules = { local_node_id: "", groups: [] };
+  var pendingLocalModes = {};
+  var expandedRuleGroups = {};
+  var editingRuleGroupId = "";
+  var confirmingDeleteGroupId = "";
+  var confirmingResetPresets = false;
+  var resetConfirmTimer = null;
+  var confirmingDisableWg = false;
+  var disableWgTimer = null;
+  var activeRulesFilter = "all";
+  var newGroupInitialMode = "proxy";
+  var wgConfigDrawerOpen = false;
+  var wgActiveSourceTab = "warp";
+  var pendingJumpTargetNode = null;
+  var draftAddDomainInputs = {};
 
   var CYR_MAP = {
     "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"e","ж":"zh","з":"z","и":"i","й":"y",
@@ -546,17 +1122,97 @@
     return Math.floor(sec / 86400) + " дн назад";
   }
 
+  function findLocalNode() {
+    for (var i = 0; i < (allNodes || []).length; i++) {
+      if (allNodes[i].is_local) return allNodes[i];
+    }
+    return null;
+  }
+
   function renderNodes(nodes) {
     var bar = document.getElementById("nodesBar");
     bar.replaceChildren();
     (nodes || []).forEach(function(n) {
-      var pill = el("span", "node-pill");
+      var isLocal = !!n.is_local;
+      var canJump = !isLocal && !!n.can_jump;
+      var pill = canJump
+        ? el("button", "node-pill jumpable")
+        : el("span", isLocal ? "node-pill current" : "node-pill");
+      if (canJump) pill.type = "button";
+
       var dot = el("span", n.status === "online" ? "dot-on" : "dot-off");
-      var cc = n.country_code ? "[" + n.country_code + "] " : "";
-      var txt = el("span", "", cc + (n.name || n.node_id) + (n.role === "ru_relay" ? " • relay" : ""));
       pill.appendChild(dot);
-      pill.appendChild(txt);
+
+      if (n.country_code) {
+        pill.appendChild(el("span", "cc-tag", String(n.country_code).toUpperCase()));
+      }
+
+      var label = (n.name || n.node_id) + (n.role === "ru_relay" ? " • relay" : "");
+      pill.appendChild(el("span", "", label));
+
+      if (n.wg_status === "active") {
+        var wgTag = el("span", "wg-dot-pill", "WG");
+        wgTag.title = "Туннель «Байпас WG» активен" +
+          (n.wg_exit_ip ? " • IP: " + n.wg_exit_ip + (n.wg_exit_country ? " (" + n.wg_exit_country + ")" : "") : "");
+        pill.appendChild(wgTag);
+      } else if (n.wg_status === "degraded" || n.wg_status === "error") {
+        var wgWarn = el("span", "badge b-warn", "WG!");
+        wgWarn.title = "Сбой WG на ноде — работает прямой выход (Fail-Open)";
+        pill.appendChild(wgWarn);
+      }
+
+      if (isLocal) {
+        pill.appendChild(el("span", "here-tag", "• вы здесь"));
+        pill.title = "Текущий сервер (" + (n.dns_domain || n.base_domain || n.public_ip || n.node_id) + ")";
+      } else if (canJump) {
+        pill.appendChild(el("span", "jump-arrow", "↗"));
+        pill.title = "Перейти в панель управления ноды «" + (n.name || n.node_id) + "» в 1 клик (без повторного ввода пароля)";
+        pill.addEventListener("click", function() {
+          requestNodeJump(n, pill);
+        });
+      } else {
+        pill.title = "Нода «" + (n.name || n.node_id) + "» — быстрый SSO-переход станет доступен после обновления этой ноды и синхронизации кластера";
+      }
+
       bar.appendChild(pill);
+    });
+  }
+
+  function requestNodeJump(targetNode, btnEl) {
+    var dirtyCnt = getDirtyModeCount();
+    if (dirtyCnt > 0) {
+      pendingJumpTargetNode = targetNode;
+      var banner = document.getElementById("pendingJumpBanner");
+      document.getElementById("pendingJumpText").textContent =
+        "На этом сервере есть несохранённые переключения маршрутов (" + dirtyCnt + "). Переход на ноду «" + (targetNode.name || targetNode.node_id) + "»:";
+      banner.classList.remove("hidden");
+      try { banner.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) {}
+      return;
+    }
+    executeNodeJump(targetNode, btnEl);
+  }
+
+  function executeNodeJump(targetNode, btnEl) {
+    if (!targetNode) return;
+    document.getElementById("pendingJumpBanner").classList.add("hidden");
+    pendingJumpTargetNode = null;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.replaceChildren(el("span", "", "⏳ Переход на " + (targetNode.name || targetNode.node_id) + "…"));
+    }
+    apiFetch("/api/admin/jump-node", "POST", {
+      target_node_id: targetNode.node_id,
+      tab: currentTab
+    }).then(function(res) {
+      if (res.status === 200 && res.body && res.body.ok && res.body.redirect_url) {
+        window.location.assign(res.body.redirect_url);
+      } else {
+        renderNodes(allNodes);
+        showToast("Ошибка перехода: " + ((res.body && (res.body.message || res.body.error)) || res.status));
+      }
+    }).catch(function() {
+      renderNodes(allNodes);
+      showToast("Сетевая ошибка при подготовке перехода на ноду");
     });
   }
 
@@ -758,9 +1414,16 @@
       inName.placeholder = n.node_id;
       tdName.appendChild(inName);
       var metaRow = el("div", "note-sub");
+      var wgNote = "";
+      if (n.wg_status === "active") {
+        wgNote = " • WG: " + (n.wg_exit_ip || "активен") + (n.wg_exit_country ? " (" + n.wg_exit_country + ")" : "");
+      } else if (n.wg_status === "degraded") {
+        wgNote = " • WG: fail-open";
+      }
       metaRow.textContent = (n.dns_domain || n.base_domain || n.public_ip || n.node_id) +
         (n.is_local ? " • [этот сервер]" : "") +
-        (n.status === "online" ? " • online" : " • offline");
+        (n.status === "online" ? " • online" : " • offline") +
+        wgNote;
       tdName.appendChild(metaRow);
       tr.appendChild(tdName);
 
@@ -1035,12 +1698,34 @@
     allNodes = b.nodes || [];
     allExternalDns = b.external_dns || [];
     allUsers = b.users || [];
+    if (b.wg_local) {
+      wgLocal = Object.assign({
+        supported: true,
+        role: "exit",
+        mode: "off",
+        status: "off",
+        exit_ip: "",
+        exit_country: "",
+        warp_plus: false,
+        endpoint: "",
+        last_error: "",
+        has_custom_conf: false
+      }, b.wg_local);
+    }
+    if (b.dns_rules) {
+      dnsRules = {
+        local_node_id: b.dns_rules.local_node_id || "",
+        groups: Array.isArray(b.dns_rules.groups) ? b.dns_rules.groups : []
+      };
+    }
+    prunePendingModes();
     var allowAuto = !!(b.dns_settings && b.dns_settings.dns_allow_auto);
     document.getElementById("dnsAllowAutoChk").checked = allowAuto;
     renderNodes(allNodes);
     renderUsers();
     renderCombainNodes();
     renderExternalDns();
+    renderRulesTab();
   }
 
   function loadOverview() {
@@ -1071,9 +1756,20 @@
     document.getElementById("admPass").focus();
   }
 
+  function normalizeTabName(raw) {
+    var s = String(raw || "").replace(/^#/, "").trim().toLowerCase();
+    if (s === "dns" || s === "rules") return s;
+    return "users";
+  }
+
   function showApp() {
     document.getElementById("loginView").classList.add("hidden");
     document.getElementById("appView").classList.remove("hidden");
+    if (window.location.hash) {
+      switchTab(normalizeTabName(window.location.hash), false);
+    } else {
+      switchTab(currentTab, false);
+    }
     loadOverview();
   }
 
@@ -1184,16 +1880,975 @@
 
   document.getElementById("searchInput").addEventListener("input", renderUsers);
 
-  // Tab navigation
-  function switchTab(tabName) {
-    var isDns = tabName === "dns";
-    document.getElementById("tabUsersBtn").classList.toggle("active", !isDns);
-    document.getElementById("tabDnsBtn").classList.toggle("active", isDns);
-    document.getElementById("usersTabView").classList.toggle("hidden", isDns);
-    document.getElementById("dnsTabView").classList.toggle("hidden", !isDns);
+  // Tab navigation + URL hash sync (#users | #dns | #rules)
+  function switchTab(tabName, updateHash) {
+    var next = normalizeTabName(tabName);
+    currentTab = next;
+    document.getElementById("tabUsersBtn").classList.toggle("active", next === "users");
+    document.getElementById("tabDnsBtn").classList.toggle("active", next === "dns");
+    document.getElementById("tabRulesBtn").classList.toggle("active", next === "rules");
+    document.getElementById("usersTabView").classList.toggle("hidden", next !== "users");
+    document.getElementById("dnsTabView").classList.toggle("hidden", next !== "dns");
+    document.getElementById("rulesTabView").classList.toggle("hidden", next !== "rules");
+    if (updateHash !== false) {
+      var targetHash = "#" + next;
+      if (window.location.hash !== targetHash) {
+        try { history.replaceState(null, "", targetHash); } catch (e) { window.location.hash = targetHash; }
+      }
+    }
   }
-  document.getElementById("tabUsersBtn").addEventListener("click", function() { switchTab("users"); });
-  document.getElementById("tabDnsBtn").addEventListener("click", function() { switchTab("dns"); });
+  document.getElementById("tabUsersBtn").addEventListener("click", function() { switchTab("users", true); });
+  document.getElementById("tabDnsBtn").addEventListener("click", function() { switchTab("dns", true); });
+  document.getElementById("tabRulesBtn").addEventListener("click", function() { switchTab("rules", true); });
+  window.addEventListener("hashchange", function() {
+    switchTab(normalizeTabName(window.location.hash), false);
+  });
+
+  // =========================================================================
+  // Tab 3: DNS Routing Rules (3-Position Switch + WG Bypass + SSO Guard)
+  // =========================================================================
+
+  function normalizeRouteMode(m) {
+    if (m === "direct" || m === "wg" || m === "proxy") return m;
+    return "proxy";
+  }
+
+  function formatModeShort(m) {
+    var mode = normalizeRouteMode(m);
+    if (mode === "direct") return "⚪ Без прокси";
+    if (mode === "wg") return "🟣 Байпас WG";
+    return "🔵 Прокси";
+  }
+
+  function getGroupEffectiveMode(g) {
+    if (pendingLocalModes[g.group_id]) return normalizeRouteMode(pendingLocalModes[g.group_id]);
+    return normalizeRouteMode(g.local_mode || g.default_mode || "proxy");
+  }
+
+  function prunePendingModes() {
+    var byId = {};
+    (dnsRules.groups || []).forEach(function(g) { byId[g.group_id] = g; });
+    Object.keys(pendingLocalModes).forEach(function(gid) {
+      var g = byId[gid];
+      if (!g || normalizeRouteMode(g.local_mode || g.default_mode) === pendingLocalModes[gid]) {
+        delete pendingLocalModes[gid];
+      }
+    });
+  }
+
+  function getDirtyModeCount() {
+    var cnt = 0;
+    (dnsRules.groups || []).forEach(function(g) {
+      var baseMode = normalizeRouteMode(g.local_mode || g.default_mode || "proxy");
+      var pend = pendingLocalModes[g.group_id];
+      if (pend && pend !== baseMode) cnt++;
+    });
+    return cnt;
+  }
+
+  function anyGroupHasEffectiveMode(targetMode) {
+    var groups = dnsRules.groups || [];
+    for (var i = 0; i < groups.length; i++) {
+      if (getGroupEffectiveMode(groups[i]) === targetMode) return true;
+    }
+    return false;
+  }
+
+  function cleanRawDomains(raw) {
+    var parts = String(raw || "").split(/[\s,;]+/);
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var d = parts[i].trim().toLowerCase();
+      if (!d) continue;
+      d = d.replace(/^https?:\/\//, "");
+      var slashIdx = d.indexOf("/");
+      if (slashIdx >= 0) d = d.slice(0, slashIdx);
+      var qIdx = d.indexOf("?");
+      if (qIdx >= 0) d = d.slice(0, qIdx);
+      d = d.replace(/:\d+$/, "");
+      d = d.replace(/^\*\./, "").replace(/^\.+|\.+$/g, "");
+      if (!d || seen[d]) continue;
+      seen[d] = true;
+      out.push(d);
+    }
+    return out;
+  }
+
+  function buildRouteSegmentedControl(activeMode, onSelect) {
+    var cur = normalizeRouteMode(activeMode);
+    var wrap = el("div", "route-seg");
+    var defs = [
+      {
+        mode: "direct",
+        label: "Без прокси",
+        dotClass: "seg-dot d-direct",
+        activeClass: "active-direct",
+        tip: "DNS отдаёт реальный IP сайта без подмены. Трафик идёт напрямую мимо сервера"
+      },
+      {
+        mode: "proxy",
+        label: "Прокси-адрес",
+        dotClass: "seg-dot d-proxy",
+        activeClass: "active-proxy",
+        tip: "Smart DNS подменяет IP на адрес этого сервера. Выход с родного IP сервера"
+      },
+      {
+        mode: "wg",
+        label: "Байпас WG",
+        dotClass: "seg-dot d-wg",
+        activeClass: "active-wg",
+        tip: "Smart DNS ведёт на этот сервер, а сервер выводит трафик группы через WireGuard / Cloudflare WARP"
+      }
+    ];
+    defs.forEach(function(def) {
+      var isAct = cur === def.mode;
+      var btn = el("button", "route-seg-btn" + (isAct ? (" " + def.activeClass) : ""));
+      btn.type = "button";
+      btn.title = def.tip;
+      btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+      btn.append(el("span", def.dotClass), el("span", "", def.label));
+      btn.addEventListener("click", function() {
+        if (cur !== def.mode) onSelect(def.mode);
+      });
+      wrap.appendChild(btn);
+    });
+    return wrap;
+  }
+
+  function renderWgCard() {
+    var localNode = findLocalNode();
+    var localLabel = localNode
+      ? ((localNode.country_code ? "[" + String(localNode.country_code).toUpperCase() + "] " : "") + (localNode.name || localNode.node_id))
+      : ((dnsRules && dnsRules.local_node_id) || "этот сервер");
+
+    document.getElementById("wgNodeNamePill").textContent = localLabel;
+    document.getElementById("rulesLocalServerBadge").textContent = "Сервер: " + localLabel;
+
+    var isRelay = (wgLocal && wgLocal.role === "ru_relay") || (localNode && localNode.role === "ru_relay");
+    document.getElementById("rulesRelayNotice").classList.toggle("hidden", !isRelay);
+    var showWgCard = !isRelay && (!wgLocal || wgLocal.supported !== false);
+    document.getElementById("wgTunnelCard").classList.toggle("hidden", !showWgCard);
+    if (!showWgCard) return;
+
+    var st = (wgLocal && wgLocal.status) || "off";
+    var mode = (wgLocal && wgLocal.mode) || "off";
+    var hasWgGroups = anyGroupHasEffectiveMode("wg");
+    var badgeEl = document.getElementById("wgStatusBadge");
+    var metaEl = document.getElementById("wgStatusMeta");
+
+    if (st === "active" && mode !== "off") {
+      var srcTitle = mode === "custom_wg"
+        ? "Свой WireGuard"
+        : (wgLocal.warp_plus ? "Cloudflare WARP+" : "Cloudflare WARP");
+      badgeEl.className = "badge b-ok";
+      badgeEl.textContent = "🟢 Активен • " + srcTitle;
+      var ipPart = wgLocal.exit_ip
+        ? ("Выходной IP: " + wgLocal.exit_ip + (wgLocal.exit_country ? " (" + wgLocal.exit_country + ")" : ""))
+        : "Туннель поднят в netns combain-warp";
+      var epPart = wgLocal.endpoint ? (" • Endpoint: " + wgLocal.endpoint) : "";
+      metaEl.textContent = ipPart + epPart + " • Группы в режиме «Байпас WG» выводятся через этот туннель.";
+    } else if (st === "degraded") {
+      badgeEl.className = "badge b-warn";
+      badgeEl.textContent = "🟠 Сбой туннеля (Fail-Open)";
+      metaEl.textContent = "Рукопожатие WG временно потеряно — трафик групп «Байпас WG» автоматически пущен напрямую с родного IP ноды без обрыва связи." +
+        (wgLocal.last_error ? (" (" + wgLocal.last_error + ")") : "");
+    } else if (st === "error") {
+      badgeEl.className = "badge b-err";
+      badgeEl.textContent = "🔴 Ошибка туннеля";
+      metaEl.textContent = wgLocal.last_error || "Не удалось поднять интерфейс wg-warp. Проверьте параметры или переподключите WARP.";
+    } else if (hasWgGroups) {
+      badgeEl.className = "badge b-warn";
+      badgeEl.textContent = "⚠️ Выключен (выбраны группы «Байпас WG»)";
+      metaEl.textContent = "Чтобы группы с фиолетовым тумблером «Байпас WG» пошли через туннель, включите авто-WARP в 1 клик или загрузите свой WireGuard .conf.";
+    } else {
+      badgeEl.className = "badge b-muted";
+      badgeEl.textContent = "⚪ Выключен";
+      metaEl.textContent = "Позволяет выводить отдельные группы доменов (например Google Gemini при проблемном RIPE GeoIP) через Cloudflare WARP или внешний WireGuard без влияния на остальные сервисы.";
+    }
+
+    var isOff = mode === "off" || st === "off";
+    document.getElementById("wgQuickWarpBtn").classList.toggle("hidden", !(isOff || st === "error"));
+    document.getElementById("wgCheckBtn").classList.toggle("hidden", mode === "off");
+    document.getElementById("wgDisableBtn").classList.toggle("hidden", mode === "off");
+    if (!confirmingDisableWg) {
+      document.getElementById("wgDisableBtn").textContent = "Отключить";
+    }
+
+    var savedHint = document.getElementById("wgSavedConfHint");
+    if (wgLocal && wgLocal.has_custom_conf) {
+      savedHint.textContent = "🔒 На сервере сохранён пользовательский WG-конфиг" +
+        (wgLocal.endpoint ? (" • Endpoint: " + wgLocal.endpoint) : "");
+      savedHint.classList.remove("hidden");
+    } else {
+      savedHint.classList.add("hidden");
+    }
+
+    document.getElementById("wgConfigDrawer").classList.toggle("hidden", !wgConfigDrawerOpen);
+    document.getElementById("wgConfigToggleBtn").textContent = wgConfigDrawerOpen
+      ? "⚙️ Скрыть настройки WG ▴"
+      : "⚙️ Настроить / Свой WG .conf ▾";
+
+    document.getElementById("wgTabWarpBtn").classList.toggle("btn-accent", wgActiveSourceTab === "warp");
+    document.getElementById("wgTabCustomBtn").classList.toggle("btn-accent", wgActiveSourceTab === "custom");
+    document.getElementById("wgPaneWarp").classList.toggle("hidden", wgActiveSourceTab !== "warp");
+    document.getElementById("wgPaneCustom").classList.toggle("hidden", wgActiveSourceTab !== "custom");
+  }
+
+  function renderDirtyBar() {
+    var dirtyCnt = getDirtyModeCount();
+    document.getElementById("rulesTabDirtyDot").classList.toggle("hidden", dirtyCnt === 0);
+    var bar = document.getElementById("rulesDirtyBar");
+    bar.classList.toggle("hidden", dirtyCnt === 0);
+    if (dirtyCnt === 0) {
+      document.getElementById("pendingJumpBanner").classList.add("hidden");
+      pendingJumpTargetNode = null;
+      return;
+    }
+
+    document.getElementById("rulesDirtyTitle").textContent =
+      "● Несохранённые переключения маршрутов на этом сервере: " + dirtyCnt;
+
+    var wgOff = !wgLocal || wgLocal.mode === "off" || wgLocal.status === "off";
+    var needsWarpOffer = wgOff && anyGroupHasEffectiveMode("wg") && (!wgLocal || wgLocal.role !== "ru_relay");
+    var warpBtn = document.getElementById("rulesSaveWithWarpBtn");
+    warpBtn.classList.toggle("hidden", !needsWarpOffer);
+    document.getElementById("rulesDirtySub").textContent = needsWarpOffer
+      ? "Выбран режим «Байпас WG», но туннель пока выключен — можно автоматически поднять Cloudflare WARP и применить маршруты одной кнопкой."
+      : "Нажмите «Сохранить и применить», чтобы атомарно обновить правила AdGuard Home и SNIProxy без обрыва активных сессий.";
+  }
+
+  function renderCopyFromNodeControls() {
+    var wrap = document.getElementById("copyFromNodeWrap");
+    var sel = document.getElementById("copySourceNodeSelect");
+    var prevVal = sel.value;
+    sel.replaceChildren();
+
+    var peers = (allNodes || []).filter(function(n) { return !n.is_local && n.role !== "ru_relay"; });
+    if (peers.length === 0) {
+      peers = (allNodes || []).filter(function(n) { return !n.is_local; });
+    }
+    if (peers.length === 0) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    peers.forEach(function(p) {
+      var cc = p.country_code ? ("[" + String(p.country_code).toUpperCase() + "] ") : "";
+      var opt = el("option", "", cc + (p.name || p.node_id));
+      opt.value = p.node_id;
+      sel.appendChild(opt);
+    });
+    if (prevVal && peers.some(function(p) { return p.node_id === prevVal; })) {
+      sel.value = prevVal;
+    }
+  }
+
+  function getOrderedGroupDomains(g) {
+    var list = [];
+    var seen = {};
+    (g.domains || []).forEach(function(d) {
+      if (d && !seen[d]) {
+        seen[d] = true;
+        list.push(d);
+      }
+    });
+    (g.disabled_domains || []).forEach(function(d) {
+      if (d && !seen[d]) {
+        seen[d] = true;
+        list.push(d);
+      }
+    });
+    return list;
+  }
+
+  function renderRulesTab() {
+    renderWgCard();
+    renderDirtyBar();
+    renderCopyFromNodeControls();
+
+    var groups = (dnsRules && Array.isArray(dnsRules.groups)) ? dnsRules.groups : [];
+    var cntAll = groups.length;
+    var cntDirect = 0;
+    var cntProxy = 0;
+    var cntWg = 0;
+    groups.forEach(function(g) {
+      var m = getGroupEffectiveMode(g);
+      if (m === "direct") cntDirect++;
+      else if (m === "wg") cntWg++;
+      else cntProxy++;
+    });
+
+    var filterBox = document.getElementById("rulesFilterChips");
+    Array.prototype.forEach.call(filterBox.querySelectorAll(".chip"), function(btn) {
+      var f = btn.getAttribute("data-filter");
+      btn.classList.toggle("active", f === activeRulesFilter);
+      if (f === "all") btn.textContent = "Все (" + cntAll + ")";
+      else if (f === "direct") btn.textContent = "⚪ Без прокси (" + cntDirect + ")";
+      else if (f === "proxy") btn.textContent = "🔵 Прокси-адрес (" + cntProxy + ")";
+      else if (f === "wg") btn.textContent = "🟣 Байпас WG (" + cntWg + ")";
+    });
+
+    var q = (document.getElementById("rulesSearchInput").value || "").trim().toLowerCase();
+    document.getElementById("rulesSearchClearBtn").classList.toggle("hidden", !q);
+
+    var container = document.getElementById("rulesGroupsList");
+    container.replaceChildren();
+
+    if (groups.length === 0) {
+      var emptyBox = el("div", "", "Каталог групп правил DNS пока пуст. Нажмите «↺ Стандартные пресеты» выше, чтобы загрузить базовые направления обхода.");
+      emptyBox.style.padding = "28px 18px";
+      emptyBox.style.textAlign = "center";
+      emptyBox.style.color = "var(--muted)";
+      container.appendChild(emptyBox);
+      return;
+    }
+
+    var nodeById = {};
+    (allNodes || []).forEach(function(n) { nodeById[n.node_id] = n; });
+    var localNid = (dnsRules && dnsRules.local_node_id) || (findLocalNode() && findLocalNode().node_id) || "";
+
+    var visibleEntries = [];
+    groups.forEach(function(g) {
+      var effMode = getGroupEffectiveMode(g);
+      if (activeRulesFilter !== "all" && effMode !== activeRulesFilter) return;
+
+      var allDoms = getOrderedGroupDomains(g);
+      var matchedDomain = false;
+      if (q) {
+        var inMeta = ((g.name || "").toLowerCase().indexOf(q) >= 0) ||
+                     ((g.description || "").toLowerCase().indexOf(q) >= 0) ||
+                     ((g.group_id || "").toLowerCase().indexOf(q) >= 0);
+        matchedDomain = allDoms.some(function(d) { return d.toLowerCase().indexOf(q) >= 0; });
+        if (!inMeta && !matchedDomain) return;
+      }
+      visibleEntries.push({ group: g, effMode: effMode, allDoms: allDoms, matchedDomain: matchedDomain });
+    });
+
+    if (visibleEntries.length === 0) {
+      var noMatch = el("div", "", "По вашему запросу или выбранному фильтру направлений не найдено.");
+      noMatch.style.padding = "26px 18px";
+      noMatch.style.textAlign = "center";
+      noMatch.style.color = "var(--muted)";
+      container.appendChild(noMatch);
+      return;
+    }
+
+    visibleEntries.forEach(function(entry) {
+      var g = entry.group;
+      var effMode = entry.effMode;
+      var allDoms = entry.allDoms;
+      var disabledSet = {};
+      (g.disabled_domains || []).forEach(function(d) { disabledSet[d] = true; });
+      var activeDoms = allDoms.filter(function(d) { return !disabledSet[d]; });
+
+      var baseMode = normalizeRouteMode(g.local_mode || g.default_mode || "proxy");
+      var isDirty = !!(pendingLocalModes[g.group_id] && pendingLocalModes[g.group_id] !== baseMode);
+      var isOpen = !!expandedRuleGroups[g.group_id] || entry.matchedDomain;
+
+      var card = el("div", "rule-group-card mode-" + effMode);
+      var head = el("div", "rule-group-head");
+
+      // Left clickable summary
+      var info = el("div", "rule-group-info");
+      info.addEventListener("click", function() {
+        expandedRuleGroups[g.group_id] = !isOpen;
+        renderRulesTab();
+      });
+
+      var titleLine = el("div", "rule-title-line");
+      titleLine.appendChild(el("span", "rule-chevron", isOpen ? "▾" : "▸"));
+      titleLine.appendChild(el("span", "rule-name", g.name || g.group_id));
+
+      var countText = activeDoms.length === allDoms.length
+        ? (allDoms.length + " дом.")
+        : (activeDoms.length + " из " + allDoms.length + " дом.");
+      titleLine.appendChild(el("span", "badge b-muted", countText));
+
+      if (!g.is_builtin) {
+        titleLine.appendChild(el("span", "badge b-cdn", "Своя группа"));
+      }
+      if (isDirty) {
+        titleLine.appendChild(el("span", "badge b-warn", "● не сохранено"));
+      }
+      info.appendChild(titleLine);
+
+      // Subtitle preview
+      var previewParts = [];
+      if (g.description) previewParts.push(g.description);
+      if (activeDoms.length > 0) {
+        var sample = activeDoms.slice(0, 4).join(", ") + (activeDoms.length > 4 ? (" +" + (activeDoms.length - 4)) : "");
+        previewParts.push(sample);
+      } else if (allDoms.length > 0) {
+        previewParts.push("Все домены в группе временно отключены");
+      } else {
+        previewParts.push("Нет доменов — раскройте карточку, чтобы добавить");
+      }
+      info.appendChild(el("div", "rule-preview", previewParts.join("  •  ")));
+
+      // Peer node modes mini-pills (from g.node_modes)
+      if (g.node_modes && typeof g.node_modes === "object") {
+        var peerTags = [];
+        Object.keys(g.node_modes).forEach(function(nid) {
+          if (!nid || nid === localNid) return;
+          var peer = nodeById[nid];
+          if (!peer || peer.role === "ru_relay") return;
+          var pTag = el("span", "peer-mode-tag");
+          var ccPrefix = peer.country_code ? ("[" + String(peer.country_code).toUpperCase() + "] ") : "";
+          pTag.textContent = ccPrefix + (peer.name || nid) + ": " + formatModeShort(g.node_modes[nid]);
+          peerTags.push(pTag);
+        });
+        if (peerTags.length > 0) {
+          var peersRow = el("div", "peer-modes-row");
+          peerTags.forEach(function(t) { peersRow.appendChild(t); });
+          info.appendChild(peersRow);
+        }
+      }
+
+      head.appendChild(info);
+
+      // Right 3-position segmented switch
+      var segCtrl = buildRouteSegmentedControl(effMode, function(nextMode) {
+        if (nextMode === baseMode) {
+          delete pendingLocalModes[g.group_id];
+        } else {
+          pendingLocalModes[g.group_id] = nextMode;
+        }
+        renderRulesTab();
+      });
+      head.appendChild(segCtrl);
+      card.appendChild(head);
+
+      // Expandable Domain Chips Drawer
+      if (isOpen) {
+        var drawer = el("div", "rule-group-drawer");
+
+        var topBar = el("div", "drawer-top-bar");
+        topBar.appendChild(el("span", "stats-text", "🌐 Состав доменов единый для всех серверов кластера"));
+
+        if (!g.is_builtin) {
+          var grpActs = el("div", "actions-row");
+          var btnRen = el("button", "btn btn-sm", editingRuleGroupId === g.group_id ? "Закрыть" : "✏️ Изменить");
+          btnRen.type = "button";
+          btnRen.addEventListener("click", function() {
+            editingRuleGroupId = (editingRuleGroupId === g.group_id) ? "" : g.group_id;
+            renderRulesTab();
+          });
+
+          var isConfirmDel = confirmingDeleteGroupId === g.group_id;
+          var btnDelGrp = el("button", "btn btn-sm btn-danger", isConfirmDel ? "⚠️ Подтвердить удаление?" : "🗑 Удалить группу");
+          btnDelGrp.type = "button";
+          btnDelGrp.addEventListener("click", function() {
+            if (confirmingDeleteGroupId !== g.group_id) {
+              confirmingDeleteGroupId = g.group_id;
+              renderRulesTab();
+              return;
+            }
+            confirmingDeleteGroupId = "";
+            dnsRulesAction({ action: "delete_group", group_id: g.group_id }, function() {
+              delete pendingLocalModes[g.group_id];
+              delete expandedRuleGroups[g.group_id];
+              showToast("Группа «" + (g.name || g.group_id) + "» удалена");
+            });
+          });
+
+          grpActs.append(btnRen, btnDelGrp);
+          topBar.appendChild(grpActs);
+        }
+        drawer.appendChild(topBar);
+
+        // Inline edit form for custom group name/description
+        if (!g.is_builtin && editingRuleGroupId === g.group_id) {
+          var editRow = el("div", "dom-add-row");
+          editRow.style.marginBottom = "10px";
+          var inEditName = el("input", "input-compact");
+          inEditName.type = "text";
+          inEditName.value = g.name || "";
+          inEditName.placeholder = "Название группы";
+
+          var inEditDesc = el("input", "input-compact");
+          inEditDesc.type = "text";
+          inEditDesc.value = g.description || "";
+          inEditDesc.placeholder = "Краткое описание";
+
+          var btnSaveMeta = el("button", "btn btn-sm btn-accent", "💾 Сохранить");
+          btnSaveMeta.type = "button";
+          btnSaveMeta.addEventListener("click", function() {
+            var newName = inEditName.value.trim();
+            if (!newName) {
+              showToast("Название группы не может быть пустым");
+              return;
+            }
+            dnsRulesAction({
+              action: "update_group",
+              group_id: g.group_id,
+              name: newName,
+              description: inEditDesc.value.trim()
+            }, function() {
+              editingRuleGroupId = "";
+              showToast("Группа обновлена");
+            });
+          });
+          editRow.append(inEditName, inEditDesc, btnSaveMeta);
+          drawer.appendChild(editRow);
+        }
+
+        // Domain tag pills
+        var cloud = el("div", "dom-cloud");
+        if (allDoms.length === 0) {
+          cloud.appendChild(el("span", "stats-text", "В этой группе пока нет доменов."));
+        } else {
+          allDoms.forEach(function(dom) {
+            var isDis = !!disabledSet[dom];
+            var isMatch = !!(q && dom.toLowerCase().indexOf(q) >= 0);
+            var chipCls = "dom-chip" + (isDis ? " disabled" : "") + (isMatch ? " dom-match" : "");
+            var chip = el("span", chipCls);
+            chip.appendChild(el("span", "dom-text", dom));
+
+            if (isDis) {
+              var btnRestore = el("button", "dom-act-btn", "↺");
+              btnRestore.type = "button";
+              btnRestore.title = "Включить домен обратно";
+              btnRestore.addEventListener("click", function() {
+                dnsRulesAction({
+                  action: "toggle_domain",
+                  group_id: g.group_id,
+                  domain: dom,
+                  disabled: false,
+                  remove: false
+                }, function() {
+                  showToast("Домен " + dom + " включён");
+                });
+              });
+              chip.appendChild(btnRestore);
+
+              var btnPurge = el("button", "dom-act-btn danger", "×");
+              btnPurge.type = "button";
+              btnPurge.title = "Удалить домен из списка";
+              btnPurge.addEventListener("click", function() {
+                dnsRulesAction({
+                  action: "toggle_domain",
+                  group_id: g.group_id,
+                  domain: dom,
+                  disabled: true,
+                  remove: true
+                }, function() {
+                  showToast("Домен " + dom + " удалён");
+                });
+              });
+              chip.appendChild(btnPurge);
+            } else if (g.is_builtin) {
+              var btnDisable = el("button", "dom-act-btn danger", "×");
+              btnDisable.type = "button";
+              btnDisable.title = "Выключить домен (останется в списке зачёркнутым — можно вернуть в 1 клик)";
+              btnDisable.addEventListener("click", function() {
+                dnsRulesAction({
+                  action: "toggle_domain",
+                  group_id: g.group_id,
+                  domain: dom,
+                  disabled: true,
+                  remove: false
+                }, function() {
+                  showToast("Домен " + dom + " выключен");
+                });
+              });
+              chip.appendChild(btnDisable);
+            } else {
+              var btnPause = el("button", "dom-act-btn", "⏸");
+              btnPause.type = "button";
+              btnPause.title = "Временно выключить домен";
+              btnPause.addEventListener("click", function() {
+                dnsRulesAction({
+                  action: "toggle_domain",
+                  group_id: g.group_id,
+                  domain: dom,
+                  disabled: true,
+                  remove: false
+                }, function() {
+                  showToast("Домен " + dom + " поставлен на паузу");
+                });
+              });
+
+              var btnRm = el("button", "dom-act-btn danger", "×");
+              btnRm.type = "button";
+              btnRm.title = "Удалить домен из группы";
+              btnRm.addEventListener("click", function() {
+                dnsRulesAction({
+                  action: "toggle_domain",
+                  group_id: g.group_id,
+                  domain: dom,
+                  disabled: false,
+                  remove: true
+                }, function() {
+                  showToast("Домен " + dom + " удалён");
+                });
+              });
+              chip.append(btnPause, btnRm);
+            }
+
+            cloud.appendChild(chip);
+          });
+        }
+        drawer.appendChild(cloud);
+
+        // Quick Add Domains row
+        var addRow = el("div", "dom-add-row");
+        var inAddDom = el("input", "input-compact");
+        inAddDom.type = "text";
+        inAddDom.spellcheck = false;
+        inAddDom.placeholder = "Добавить домен или список через пробел / запятую (напр. cursor.com)";
+        inAddDom.value = draftAddDomainInputs[g.group_id] || "";
+        inAddDom.addEventListener("input", function() {
+          draftAddDomainInputs[g.group_id] = inAddDom.value;
+        });
+
+        var btnAddDom = el("button", "btn btn-sm btn-accent", "+ Добавить");
+        btnAddDom.type = "button";
+
+        function submitAddDomains() {
+          var rawVal = inAddDom.value.trim();
+          var cleaned = cleanRawDomains(rawVal);
+          if (cleaned.length === 0) {
+            showToast("Введите хотя бы один корректный домен");
+            inAddDom.focus();
+            return;
+          }
+          btnAddDom.disabled = true;
+          dnsRulesAction({
+            action: "add_domains",
+            group_id: g.group_id,
+            raw_domains: rawVal,
+            domains: cleaned
+          }, function() {
+            draftAddDomainInputs[g.group_id] = "";
+            showToast("✓ Добавлено доменов: " + cleaned.length);
+          }, function() {
+            btnAddDom.disabled = false;
+          });
+        }
+
+        inAddDom.addEventListener("keydown", function(e) {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submitAddDomains();
+          }
+        });
+        btnAddDom.addEventListener("click", submitAddDomains);
+
+        addRow.append(inAddDom, btnAddDom);
+        drawer.appendChild(addRow);
+        card.appendChild(drawer);
+      }
+
+      container.appendChild(card);
+    });
+  }
+
+  function dnsRulesAction(payload, onDone, onFail) {
+    return apiFetch("/api/dns/rules", "POST", payload).then(function(res) {
+      if (res.status === 200 && res.body && res.body.ok) {
+        if (onDone) onDone(res.body);
+        if (res.body.overview) applyOverview(res.body.overview);
+        else loadOverview();
+      } else {
+        if (onFail) onFail(res);
+        showToast("Ошибка: " + ((res.body && (res.body.message || res.body.error)) || res.status));
+      }
+    }).catch(function() {
+      if (onFail) onFail();
+      showToast("Сетевая ошибка при сохранении правил DNS");
+    });
+  }
+
+  function savePendingModes(autoEnableWarp, afterSaveCb) {
+    var modesMap = {};
+    (dnsRules.groups || []).forEach(function(g) {
+      modesMap[g.group_id] = getGroupEffectiveMode(g);
+    });
+    var btnSave = document.getElementById("rulesSaveModesBtn");
+    var btnWarp = document.getElementById("rulesSaveWithWarpBtn");
+    btnSave.disabled = true;
+    btnWarp.disabled = true;
+    var origText = btnSave.textContent;
+    btnSave.textContent = autoEnableWarp ? "⏳ Запуск WARP и применение…" : "⏳ Применение…";
+
+    dnsRulesAction({
+      action: "set_local_modes",
+      modes: modesMap,
+      auto_enable_warp: !!autoEnableWarp
+    }, function() {
+      pendingLocalModes = {};
+      btnSave.disabled = false;
+      btnWarp.disabled = false;
+      btnSave.textContent = origText;
+      showToast(autoEnableWarp
+        ? "✓ Авто-WARP подключён и маршруты применены!"
+        : "✓ Маршруты Smart DNS сохранены и применены!");
+      if (afterSaveCb) afterSaveCb();
+    }, function() {
+      btnSave.disabled = false;
+      btnWarp.disabled = false;
+      btnSave.textContent = origText;
+    });
+  }
+
+  function wgTunnelAction(payload, btnEl, busyText, okMessage, onDone) {
+    var errEl = document.getElementById("wgActionErr");
+    errEl.textContent = "";
+    var prevLabel = btnEl ? btnEl.textContent : "";
+    if (btnEl) {
+      btnEl.disabled = true;
+      if (busyText) btnEl.textContent = busyText;
+    }
+    apiFetch("/api/dns/wg-tunnel", "POST", payload).then(function(res) {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = prevLabel;
+      }
+      if (res.status === 200 && res.body && res.body.ok) {
+        if (res.body.wg_local) wgLocal = Object.assign(wgLocal, res.body.wg_local);
+        if (onDone) onDone(res.body);
+        if (res.body.overview) applyOverview(res.body.overview);
+        else loadOverview();
+        if (okMessage) showToast(okMessage);
+      } else {
+        var msg = (res.body && (res.body.message || res.body.error)) || ("Код " + res.status);
+        errEl.textContent = "Ошибка WG: " + msg;
+        showToast("Ошибка WG: " + msg);
+      }
+    }).catch(function() {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = prevLabel;
+      }
+      errEl.textContent = "Сетевая ошибка при обращении к /api/dns/wg-tunnel";
+      showToast("Сетевая ошибка при настройке WG-туннеля");
+    });
+  }
+
+  // Bindings: Jump Guard Banner
+  document.getElementById("jumpSaveAndGoBtn").addEventListener("click", function() {
+    var target = pendingJumpTargetNode;
+    if (!target) return;
+    savePendingModes(false, function() {
+      executeNodeJump(target, null);
+    });
+  });
+  document.getElementById("jumpDiscardAndGoBtn").addEventListener("click", function() {
+    var target = pendingJumpTargetNode;
+    pendingLocalModes = {};
+    renderRulesTab();
+    if (target) executeNodeJump(target, null);
+  });
+  document.getElementById("jumpCancelBtn").addEventListener("click", function() {
+    pendingJumpTargetNode = null;
+    document.getElementById("pendingJumpBanner").classList.add("hidden");
+  });
+
+  // Bindings: WG Tunnel Card
+  document.getElementById("wgConfigToggleBtn").addEventListener("click", function() {
+    wgConfigDrawerOpen = !wgConfigDrawerOpen;
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+  document.getElementById("wgTabWarpBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "warp";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+  document.getElementById("wgTabCustomBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "custom";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+  document.getElementById("wgQuickWarpBtn").addEventListener("click", function(e) {
+    wgTunnelAction({ action: "enable_warp", license_key: "" }, e.currentTarget, "⏳ Подключение WARP…", "✓ Cloudflare WARP подключён!");
+  });
+  document.getElementById("wgApplyWarpBtn").addEventListener("click", function(e) {
+    var lic = document.getElementById("wgWarpLicenseInput").value.trim();
+    wgTunnelAction({ action: "enable_warp", license_key: lic }, e.currentTarget, "⏳ Регистрация WARP…", "✓ Cloudflare WARP активирован!", function() {
+      wgConfigDrawerOpen = false;
+    });
+  });
+  document.getElementById("wgConfFileInput").addEventListener("change", function(e) {
+    var file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 65536) {
+      document.getElementById("wgActionErr").textContent = "Файл слишком большой (максимум 64 КБ для .conf).";
+      e.target.value = "";
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function() {
+      document.getElementById("wgCustomConfTextarea").value = String(reader.result || "");
+      document.getElementById("wgActionErr").textContent = "";
+      showToast("Файл «" + file.name + "» загружен в поле — нажмите «Сохранить конфиг»");
+    };
+    reader.readAsText(file, "utf-8");
+    e.target.value = "";
+  });
+  document.getElementById("wgApplyCustomBtn").addEventListener("click", function(e) {
+    var confText = document.getElementById("wgCustomConfTextarea").value.trim();
+    var errEl = document.getElementById("wgActionErr");
+    if (!confText) {
+      errEl.textContent = "Вставьте содержимое конфига WireGuard ([Interface] и [Peer]) или выберите файл .conf.";
+      return;
+    }
+    wgTunnelAction({ action: "set_custom_wg", wg_conf: confText }, e.currentTarget, "⏳ Поднятие WG…", "✓ Пользовательский WireGuard туннель поднят!", function() {
+      document.getElementById("wgCustomConfTextarea").value = "";
+      wgConfigDrawerOpen = false;
+    });
+  });
+  document.getElementById("wgCheckBtn").addEventListener("click", function(e) {
+    wgTunnelAction({ action: "check" }, e.currentTarget, "⏳ Проверка…", "", function(body) {
+      var st = (body && body.wg_local) || wgLocal;
+      if (st && st.status === "active") {
+        showToast("✓ Туннель работает • Выходной IP: " + (st.exit_ip || "OK") + (st.exit_country ? (" (" + st.exit_country + ")") : ""));
+      } else {
+        showToast("Статус WG: " + ((st && (st.last_error || st.status)) || "проверено"));
+      }
+    });
+  });
+  document.getElementById("wgDisableBtn").addEventListener("click", function(e) {
+    var btn = e.currentTarget;
+    if (!confirmingDisableWg) {
+      confirmingDisableWg = true;
+      btn.textContent = "⚠️ Отключить WG?";
+      if (disableWgTimer) clearTimeout(disableWgTimer);
+      disableWgTimer = setTimeout(function() {
+        confirmingDisableWg = false;
+        btn.textContent = "Отключить";
+      }, 3800);
+      return;
+    }
+    confirmingDisableWg = false;
+    if (disableWgTimer) clearTimeout(disableWgTimer);
+    wgTunnelAction({ action: "disable" }, btn, "⏳ Отключение…", "Туннель «Байпас WG» отключён");
+  });
+
+  // Bindings: Sticky Dirty Bar
+  document.getElementById("rulesDiscardModesBtn").addEventListener("click", function() {
+    pendingLocalModes = {};
+    renderRulesTab();
+    showToast("Несохранённые переключения отменены");
+  });
+  document.getElementById("rulesSaveModesBtn").addEventListener("click", function() {
+    savePendingModes(false);
+  });
+  document.getElementById("rulesSaveWithWarpBtn").addEventListener("click", function() {
+    savePendingModes(true);
+  });
+
+  // Bindings: Copy modes from peer node, New Group, Reset Presets
+  document.getElementById("copyFromNodeBtn").addEventListener("click", function() {
+    var srcId = document.getElementById("copySourceNodeSelect").value;
+    if (!srcId) return;
+    dnsRulesAction({ action: "copy_from_node", source_node_id: srcId }, function() {
+      pendingLocalModes = {};
+      showToast("✓ Положения тумблеров скопированы и применены на этом сервере!");
+    });
+  });
+
+  document.getElementById("resetRuleDefaultsBtn").addEventListener("click", function(e) {
+    var btn = e.currentTarget;
+    if (!confirmingResetPresets) {
+      confirmingResetPresets = true;
+      btn.textContent = "⚠️ Подтвердить сброс пресетов?";
+      if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = setTimeout(function() {
+        confirmingResetPresets = false;
+        btn.textContent = "↺ Стандартные пресеты";
+      }, 4000);
+      return;
+    }
+    confirmingResetPresets = false;
+    if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+    btn.textContent = "↺ Стандартные пресеты";
+    dnsRulesAction({ action: "reset_defaults" }, function() {
+      showToast("✓ Стандартные группы и домены восстановлены");
+    });
+  });
+
+  function syncNewGroupModeSegUI() {
+    var box = document.getElementById("newGroupModeSeg");
+    Array.prototype.forEach.call(box.querySelectorAll(".route-seg-btn"), function(b) {
+      var m = b.getAttribute("data-mode");
+      b.classList.toggle("active-direct", m === "direct" && newGroupInitialMode === "direct");
+      b.classList.toggle("active-proxy", m === "proxy" && newGroupInitialMode === "proxy");
+      b.classList.toggle("active-wg", m === "wg" && newGroupInitialMode === "wg");
+    });
+  }
+  Array.prototype.forEach.call(document.getElementById("newGroupModeSeg").querySelectorAll(".route-seg-btn"), function(btn) {
+    btn.addEventListener("click", function() {
+      newGroupInitialMode = normalizeRouteMode(btn.getAttribute("data-mode"));
+      syncNewGroupModeSegUI();
+    });
+  });
+
+  document.getElementById("newRuleGroupToggleBtn").addEventListener("click", function() {
+    var box = document.getElementById("newGroupFormCard");
+    var willOpen = box.classList.contains("hidden");
+    box.classList.toggle("hidden", !willOpen);
+    document.getElementById("newGroupErr").textContent = "";
+    if (willOpen) document.getElementById("newGroupNameInput").focus();
+  });
+  document.getElementById("createGroupCancelBtn").addEventListener("click", function() {
+    document.getElementById("newGroupFormCard").classList.add("hidden");
+    document.getElementById("newGroupErr").textContent = "";
+  });
+  document.getElementById("createGroupSubmitBtn").addEventListener("click", function(e) {
+    var errEl = document.getElementById("newGroupErr");
+    errEl.textContent = "";
+    var name = document.getElementById("newGroupNameInput").value.trim();
+    var desc = document.getElementById("newGroupDescInput").value.trim();
+    var rawDoms = document.getElementById("newGroupDomainsInput").value.trim();
+    if (!name) {
+      errEl.textContent = "Введите название новой группы направлений.";
+      document.getElementById("newGroupNameInput").focus();
+      return;
+    }
+    var cleaned = cleanRawDomains(rawDoms);
+    var btn = e.currentTarget;
+    btn.disabled = true;
+    apiFetch("/api/dns/rules", "POST", {
+      action: "create_group",
+      name: name,
+      description: desc,
+      raw_domains: rawDoms,
+      domains: cleaned,
+      local_mode: newGroupInitialMode
+    }).then(function(res) {
+      btn.disabled = false;
+      if (res.status === 200 && res.body && res.body.ok) {
+        document.getElementById("newGroupNameInput").value = "";
+        document.getElementById("newGroupDescInput").value = "";
+        document.getElementById("newGroupDomainsInput").value = "";
+        document.getElementById("newGroupFormCard").classList.add("hidden");
+        if (res.body.group_id) expandedRuleGroups[res.body.group_id] = true;
+        if (res.body.overview) applyOverview(res.body.overview);
+        else loadOverview();
+        showToast("✓ Группа «" + name + "» создана!");
+      } else {
+        errEl.textContent = (res.body && (res.body.message || res.body.error)) || ("Ошибка " + res.status);
+      }
+    }).catch(function() {
+      btn.disabled = false;
+      errEl.textContent = "Сетевая ошибка при создании группы";
+    });
+  });
+
+  // Bindings: Search & Filter Chips
+  document.getElementById("rulesSearchInput").addEventListener("input", renderRulesTab);
+  document.getElementById("rulesSearchClearBtn").addEventListener("click", function() {
+    document.getElementById("rulesSearchInput").value = "";
+    renderRulesTab();
+  });
+  Array.prototype.forEach.call(document.getElementById("rulesFilterChips").querySelectorAll(".chip"), function(btn) {
+    btn.addEventListener("click", function() {
+      activeRulesFilter = btn.getAttribute("data-filter") || "all";
+      renderRulesTab();
+    });
+  });
 
   // Global dns_allow_auto toggle
   document.getElementById("dnsAllowAutoChk").addEventListener("change", function(e) {

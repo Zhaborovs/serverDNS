@@ -102,8 +102,10 @@ mod_service_update_local() {
         fi
     fi
 
-    # 7.1. Если это ru_relay и после mesh sync обновился mesh_cascade_target.json — пересинхронизируем sniproxy
-    if [[ "${MESH_ROLE:-exit}" == "ru_relay" ]] && command -v sniproxy >/dev/null 2>&1 && declare -f mod_sniproxy_sync_domains >/dev/null 2>&1; then
+    # 7.1. Миграция и горячая синхронизация 3-режимных правил DNS (AdGuard Home + sniproxy + Байпас WG)
+    if [[ -f "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" && -f "${STATE_DIR}/mesh/mesh.db" ]]; then
+        python3 "${PROJECT_ROOT}/scripts/mesh/combain_mesh.py" dns-reconcile --state-dir "${STATE_DIR}" >/dev/null 2>&1 || true
+    elif [[ "${MESH_ROLE:-exit}" == "ru_relay" ]] && command -v sniproxy >/dev/null 2>&1 && declare -f mod_sniproxy_sync_domains >/dev/null 2>&1; then
         mod_sniproxy_sync_domains || true
     fi
 

@@ -109,9 +109,11 @@ _sniproxy_render_file() {
         synth_rules="    # SERVER_IP еще не определен (синтетический псевдо-SNI пропущен)"
     fi
 
+    local warp_rules="${SNIPROXY_WARP_RULES:-    # Направления в режиме «Байпас WG» на этой ноде не активны}"
+
     python3 - "${PROJECT_ROOT}/templates/sniproxy.conf.tpl" "$out_file" \
         "$base_regex" "$nginx_target_port" "$nginx_target_port" "$pp_suffix" \
-        "$dns_rules" "$synth_rules" "$whitelist_rules" "$geo_rules" "$ipv6_listener_block" <<'PYEOF'
+        "$dns_rules" "$synth_rules" "$whitelist_rules" "$warp_rules" "$geo_rules" "$ipv6_listener_block" <<'PYEOF'
 import sys
 from pathlib import Path
 
@@ -125,6 +127,7 @@ from pathlib import Path
     dns_rules,
     synth_rules,
     wl_rules,
+    warp_rules,
     geo_rules,
     ipv6_block,
 ) = sys.argv[1:]
@@ -138,6 +141,7 @@ content = (
     .replace("${DNS_DOMAIN_RULES}", dns_rules.rstrip())
     .replace("${SYNTH_IP_AUTH_RULES}", synth_rules.rstrip())
     .replace("${WHITELIST_SNI_RULES}", wl_rules.rstrip())
+    .replace("${WARP_DOMAIN_RULES}", warp_rules.rstrip())
     .replace("${GEO_DOMAIN_RULES}", geo_rules.rstrip())
     .replace("${IPV6_LISTENER_BLOCK}", ipv6_block.rstrip())
 )
@@ -158,6 +162,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=${bin_path} -c /etc/sniproxy.conf -f
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -217,28 +222,75 @@ mod_sniproxy_sync_domains() {
         log_warn "Роль ноды ru_relay, но активная exit-нода в ${STATE_DIR}/mesh_cascade_target.json не найдена (оставлен *:443)."
     fi
 
-    # Правила обхода геоблокировок (строго из активного списка + агрегированные паттерны Google/MS)
+    # Правила обхода геоблокировок: компилируем 3-позиционные режимы (direct / proxy / wg) из mesh.db,
+    # либо из базового пресета при первичной установке до инициализации mesh.db (строго без широких .*google\.com$ хвостов!)
     local geo_rules=""
-    local effective_domains
-    effective_domains="$(python3 "${PROJECT_ROOT}/scripts/py_helpers/agh_config_manager.py" list-effective \
-        --preset "${PROJECT_ROOT}/config/presets/geo_domains.list" \
-        --custom "$custom_file" \
-        --excluded "$excluded_file")"
+    local warp_rules="    # Направления в режиме «Байпас WG» на этой ноде не активны"
+    local mesh_db_file="${STATE_DIR}/mesh/mesh.db"
 
-    while IFS= read -r g_dom; do
-        [[ -z "$g_dom" ]] && continue
-        local g_esc
-        g_esc="$(_sniproxy_escape_regex "$g_dom")"
-        geo_rules+="    .*${g_esc}\$ ${geo_upstream}"$'\n'
-    done <<< "$effective_domains"
+    if [[ -f "$mesh_db_file" ]]; then
+        local compiled_json=""
+        compiled_json="$(python3 - "${PROJECT_ROOT}" "${STATE_DIR}" "$mesh_db_file" "${MESH_ROLE:-exit}" <<'PYEOF' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+proj_root, state_dir, db_file, role = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+sys.path.insert(0, str(proj_root))
+from scripts.mesh.mesh_db import MeshDB
+from scripts.py_helpers.warp_manager import get_local_wg_state, render_sniproxy_warp_conf
+with MeshDB(db_file) as db:
+    db.ensure_default_dns_rules(state_dir=state_dir)
+    nid = db.get_meta("local_node_id", "")
+    wg_st = get_local_wg_state(state_dir, role=role)
+    wg_act = wg_st["mode"] != "off" and wg_st["status"] == "active"
+    comp = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_act)
+    warp_dir = state_dir / "warp"
+    warp_dir.mkdir(parents=True, exist_ok=True)
+    (warp_dir / "sniproxy-warp.conf").write_text(render_sniproxy_warp_conf(comp["wg_domains"]), encoding="utf-8")
+    print(json.dumps({"wg": comp["wg_domains"], "proxy": comp["proxy_domains"]}))
+PYEOF
+)"
+        if [[ -n "$compiled_json" ]]; then
+            local wg_doms_txt="" proxy_doms_txt=""
+            wg_doms_txt="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("wg",[])))' "$compiled_json" 2>/dev/null || true)"
+            proxy_doms_txt="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("proxy",[])))' "$compiled_json" 2>/dev/null || true)"
+            if [[ -n "$wg_doms_txt" ]]; then
+                warp_rules=""
+                while IFS= read -r w_dom; do
+                    [[ -z "$w_dom" ]] && continue
+                    local w_esc
+                    w_esc="$(_sniproxy_escape_regex "$w_dom")"
+                    warp_rules+="    (^|\\.)${w_esc}\$ 10.200.99.2:14443"$'\n'
+                done <<< "$wg_doms_txt"
+            fi
+            if [[ -n "$proxy_doms_txt" ]]; then
+                while IFS= read -r g_dom; do
+                    [[ -z "$g_dom" ]] && continue
+                    local g_esc
+                    g_esc="$(_sniproxy_escape_regex "$g_dom")"
+                    geo_rules+="    (^|\\.)${g_esc}\$ ${geo_upstream}"$'\n'
+                done <<< "$proxy_doms_txt"
+            fi
+        fi
+    fi
 
-    # Агрегированные регулярные выражения для поддоменов Google и Microsoft
-    geo_rules+="    .*google\\.com\$ ${geo_upstream}"$'\n'
-    geo_rules+="    .*googleapis\\.com\$ ${geo_upstream}"$'\n'
-    geo_rules+="    .*google\$ ${geo_upstream}"$'\n'
-    geo_rules+="    .*goog\$ ${geo_upstream}"$'\n'
-    geo_rules+="    .*gstatic\\.com\$ ${geo_upstream}"$'\n'
-    geo_rules+="    .*microsoft\\.com\$ ${geo_upstream}"$'\n'
+    if [[ -z "$geo_rules" && ! -f "$mesh_db_file" ]]; then
+        local effective_domains
+        effective_domains="$(python3 "${PROJECT_ROOT}/scripts/py_helpers/agh_config_manager.py" list-effective \
+            --preset "${PROJECT_ROOT}/config/presets/geo_domains.list" \
+            --custom "$custom_file" \
+            --excluded "$excluded_file")"
+
+        while IFS= read -r g_dom; do
+            [[ -z "$g_dom" ]] && continue
+            local g_esc
+            g_esc="$(_sniproxy_escape_regex "$g_dom")"
+            geo_rules+="    (^|\\.)${g_esc}\$ ${geo_upstream}"$'\n'
+        done <<< "$effective_domains"
+    fi
+    if [[ -z "$geo_rules" ]]; then
+        geo_rules="    # Направления в режиме «Прокси-адрес» пусты"
+    fi
+    SNIPROXY_WARP_RULES="$warp_rules"
 
     # Проверяем наличие внешнего IPv6 и при наличии включаем dual-stack слушатель [::]:443
     local srv_ipv4="${SERVER_IP:-}"
@@ -309,10 +361,17 @@ mod_sniproxy_sync_domains() {
     fi
     chmod 644 /etc/sniproxy.conf
 
-    log_info "Перезапуск службы sniproxy..."
-    killall sniproxy 2>/dev/null || true
+    log_info "Применение конфигурации службы sniproxy..."
     systemctl enable sniproxy >/dev/null 2>&1 || true
-    systemctl restart sniproxy
+    if systemctl is-active --quiet sniproxy 2>/dev/null; then
+        systemctl reload sniproxy 2>/dev/null || systemctl restart sniproxy
+    else
+        killall sniproxy 2>/dev/null || true
+        systemctl restart sniproxy
+    fi
+    if systemctl is-active --quiet combain-sniproxy-warp.service 2>/dev/null; then
+        systemctl reload combain-sniproxy-warp.service 2>/dev/null || systemctl restart combain-sniproxy-warp.service || true
+    fi
     sleep 1
 
     if ss -tulnp | grep -qE ':443\s'; then

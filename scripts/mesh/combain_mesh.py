@@ -302,9 +302,15 @@ def cmd_init_node(args: argparse.Namespace) -> int:
     raw_sort_order = getattr(args, "sort_order", None)
     sort_order_val: int | None = int(raw_sort_order) if raw_sort_order is not None else None
     raw_desc = getattr(args, "description", None)
+    raw_admin_path = (
+        getattr(args, "admin_path", "")
+        or os.environ.get("USERS_ADMIN_PATH", "")
+        or env_map.get("USERS_ADMIN_PATH", "")
+    ).strip()
 
     with MeshDB(db_path) as db:
         db.ensure_default_external_dns(restore_deleted=False)
+        db.ensure_default_dns_rules(state_dir=sdir)
         target_nid = args.node_id or db.get_meta("local_node_id") or None
         existing_node = db.get_node(target_nid) if target_nid else None
         db_locked = bool(existing_node and int(existing_node.get("country_locked") or 0) == 1)
@@ -354,6 +360,7 @@ def cmd_init_node(args: argparse.Namespace) -> int:
             dns_sort_order=sort_order_val,
             dns_description=raw_desc,
             is_cdn=is_cdn_val,
+            admin_path=raw_admin_path or None,
             status="online",
             last_seen=now_ms(),
         )
@@ -573,8 +580,10 @@ def cmd_cluster_update(args: argparse.Namespace) -> int:
 
 def cmd_daemon(args: argparse.Namespace) -> int:
     db_path = _resolve_db_path(args)
+    sdir = _resolve_state_dir(args)
     db = MeshDB(db_path)
     db.ensure_default_external_dns(restore_deleted=False)
+    db.ensure_default_dns_rules(state_dir=sdir)
     local_node_id = args.node_id or db.get_meta("local_node_id", "")
     secret = _resolve_secret(args, db)
     port = _resolve_port(args, db)
@@ -599,6 +608,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         sync_interval_sec=args.sync_interval,
         offline_threshold_sec=args.offline_threshold,
         xui_db_path=_resolve_xui_db(args),
+        state_dir=sdir,
     )
     server = MeshAPIServer(
         db,
@@ -608,7 +618,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         port=port,
         mesh_bind_host=mesh_bind,
         sync_engine=engine,
-        state_dir=_resolve_state_dir(args),
+        state_dir=sdir,
     )
 
     stop_flag = False
@@ -1089,6 +1099,118 @@ def cmd_sync_now(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
+    """Manage local WireGuard / Cloudflare WARP bypass tunnel and reconcile DNS routing."""
+    from scripts.py_helpers.warp_manager import (
+        check_wg_tunnel_health,
+        disable_wg_tunnel,
+        enable_custom_wg_tunnel,
+        enable_warp_tunnel,
+        get_local_wg_state,
+        reconcile_local_dns_routing,
+    )
+
+    db_path = _resolve_db_path(args)
+    sdir = _resolve_state_dir(args) or db_path.parent
+    with MeshDB(db_path) as db:
+        nid = db.get_meta("local_node_id", "")
+        ln = db.get_node(nid) if nid else None
+        role = str((ln or {}).get("role") or "exit")
+        cmd = args.command
+        try:
+            if cmd == "wg-status":
+                st, _ = check_wg_tunnel_health(sdir, role=role) if get_local_wg_state(sdir, role=role)["mode"] != "off" else (get_local_wg_state(sdir, role=role), False)
+            elif cmd == "wg-enable-warp":
+                st = enable_warp_tunnel(sdir, license_key=getattr(args, "license", ""), role=role)
+            elif cmd == "wg-set-custom":
+                conf_file = Path(args.conf_file)
+                if not conf_file.is_file():
+                    print(f"[ERR] Файл не найден: {conf_file}", file=sys.stderr)
+                    return 1
+                own = {str((ln or {}).get("public_ip") or "")}
+                st = enable_custom_wg_tunnel(sdir, conf_file.read_text(encoding="utf-8"), role=role, own_ips=own)
+            elif cmd == "wg-disable":
+                st = disable_wg_tunnel(sdir, role=role)
+            else:
+                return 2
+        except Exception as exc:
+            print(f"[ERR] {exc}", file=sys.stderr)
+            return 1
+
+        if nid:
+            db.update_node_wg_telemetry(
+                nid,
+                wg_mode=st["mode"],
+                wg_status=st["status"],
+                wg_exit_ip=st["exit_ip"],
+                wg_exit_country=st["exit_country"],
+            )
+        if cmd != "wg-status":
+            reconcile_local_dns_routing(db, sdir, local_node_id=nid)
+            if not getattr(args, "no_sync", False):
+                _best_effort_post_write_sync(args, db)
+
+        if getattr(args, "json", False):
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[OK] WG Bypass: mode={st['mode']} status={st['status']} "
+                f"exit_ip={st['exit_ip'] or '-'} ({st['exit_country'] or '-'}) endpoint={st['endpoint'] or '-'}"
+            )
+            if st.get("last_error"):
+                print(f"     Note: {st['last_error']}")
+    return 0
+
+
+def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
+    """List or switch 3-way DNS rule group modes on this node and reconcile AdGuard + SNIProxy."""
+    from scripts.py_helpers.warp_manager import reconcile_local_dns_routing
+
+    db_path = _resolve_db_path(args)
+    sdir = _resolve_state_dir(args) or db_path.parent
+    with MeshDB(db_path) as db:
+        db.ensure_default_dns_rules(state_dir=sdir)
+        nid = db.get_meta("local_node_id", "") or "local"
+
+        if args.command == "dns-reconcile":
+            res = reconcile_local_dns_routing(db, sdir, local_node_id=nid)
+            if getattr(args, "json", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"[OK] DNS routing reconciled: adguard={res['adguard_apply']} "
+                    f"proxy={res['proxy_domains_count']} wg={res['wg_domains_count']}"
+                )
+            return 0
+
+        if args.command == "dns-rules-set-mode":
+            try:
+                db.set_node_dns_modes(nid, {args.group: args.mode})
+            except Exception as exc:
+                print(f"[ERR] {exc}", file=sys.stderr)
+                return 1
+            reconcile_local_dns_routing(db, sdir, local_node_id=nid)
+            if not getattr(args, "no_sync", False):
+                _best_effort_post_write_sync(args, db)
+            print(f"[OK] Группа '{args.group}' на этом сервере переведена в режим '{args.mode}'.")
+            return 0
+
+        groups = db.list_dns_rule_groups(include_deleted=False)
+        modes = db.get_node_dns_modes(nid)
+        if getattr(args, "json", False):
+            out = [{**g, "local_mode": modes.get(g["group_id"], g["default_mode"])} for g in groups]
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"{'GROUP_ID':<20} {'MODE':<8} {'DOMAINS':<8} NAME")
+            print("-" * 74)
+            for g in groups:
+                gid = g["group_id"]
+                m = modes.get(gid, g["default_mode"])
+                act_cnt = len(g["domains"]) - len(g["disabled_domains"])
+                print(f"{gid:<20} {m:<8} {act_cnt:<8} {g['name']}")
+    return 0
+
+
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--db", default=argparse.SUPPRESS, help="Path to mesh.db SQLite file")
     parser.add_argument(
@@ -1130,6 +1252,7 @@ def _add_init_node_args(p_init: argparse.ArgumentParser) -> None:
     p_init.add_argument("--is-cdn", type=int, choices=(0, 1), default=None)
     p_init.add_argument("--sort-order", type=int, default=None)
     p_init.add_argument("--description", default=None)
+    p_init.add_argument("--admin-path", default="", help="Secret Web Admin URL slug for 1-click cluster SSO")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1334,6 +1457,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync-now", parents=[common], help="Trigger immediate P2P sync")
     p_sync.add_argument("--node-id", default="")
 
+    # WG / WARP bypass & 3-mode DNS rules CLI
+    sub.add_parser("wg-status", parents=[common], help="Show local WireGuard / Cloudflare WARP bypass status")
+    p_wgew = sub.add_parser("wg-enable-warp", parents=[common], help="Enable 1-click Cloudflare WARP bypass")
+    p_wgew.add_argument("--license", default="", help="Optional WARP+ license key")
+    p_wgew.add_argument("--no-sync", action="store_true")
+
+    p_wgc = sub.add_parser("wg-set-custom", parents=[common], help="Activate custom WireGuard .conf in netns")
+    p_wgc.add_argument("--conf-file", required=True, help="Path to WireGuard .conf file")
+    p_wgc.add_argument("--no-sync", action="store_true")
+
+    p_wgd = sub.add_parser("wg-disable", parents=[common], help="Disable local WireGuard / WARP bypass")
+    p_wgd.add_argument("--no-sync", action="store_true")
+
+    sub.add_parser("dns-rules-list", parents=[common], help="List Smart DNS rule groups and local 3-way modes")
+    p_drm = sub.add_parser("dns-rules-set-mode", parents=[common], help="Set local 3-way mode for a DNS rule group")
+    p_drm.add_argument("--group", required=True, help="Group ID (e.g. google_gemini, openai)")
+    p_drm.add_argument("--mode", choices=("direct", "proxy", "wg"), required=True)
+    p_drm.add_argument("--no-sync", action="store_true")
+
+    sub.add_parser("dns-reconcile", parents=[common], help="Compile and hot-apply DNS rules to AdGuard + SNIProxy")
+
     return parser
 
 
@@ -1344,6 +1488,10 @@ def main(argv: list[str] | None = None) -> int:
     cmd = args.command
     if cmd in ("init-node", "upsert-local-node"):
         return cmd_init_node(args)
+    if cmd in ("wg-status", "wg-enable-warp", "wg-set-custom", "wg-disable"):
+        return cmd_wg_tunnel_cli(args)
+    if cmd in ("dns-rules-list", "dns-rules-set-mode", "dns-reconcile"):
+        return cmd_dns_rules_cli(args)
     if cmd == "join-peer":
         return cmd_join_peer(args)
     if cmd == "invite-create":
