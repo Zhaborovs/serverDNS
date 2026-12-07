@@ -32,7 +32,7 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 DEFAULT_GEO_PRESET_PATH = Path(__file__).resolve().parents[2] / "config" / "presets" / "geo_domains.list"
 
 VALID_DNS_MODES: tuple[str, ...] = ("direct", "proxy", "wg")
-VALID_WG_MODES: tuple[str, ...] = ("off", "warp_auto", "custom_wg")
+VALID_WG_MODES: tuple[str, ...] = ("off", "warp_auto", "custom_wg", "mesh_peer")
 VALID_WG_STATUSES: tuple[str, ...] = ("off", "active", "degraded", "error")
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _ADMIN_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")

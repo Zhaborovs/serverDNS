@@ -834,22 +834,29 @@
         <div class="actions-row">
           <button id="wgQuickWarpBtn" class="btn btn-sm btn-wg" type="button">⚡ Включить авто-WARP в 1 клик</button>
           <button id="wgCheckBtn" class="btn btn-sm hidden" type="button">🩺 Проверить выход</button>
-          <button id="wgConfigToggleBtn" class="btn btn-sm" type="button">⚙️ Настроить / Свой WG .conf ▾</button>
+          <button id="wgConfigToggleBtn" class="btn btn-sm" type="button">⚙️ Источник WG / Каскад ▾</button>
           <button id="wgDisableBtn" class="btn btn-sm btn-danger hidden" type="button">Отключить</button>
         </div>
       </div>
 
-      <!-- Раскрывающийся отсек выбора источника WG (Авто-WARP или Свой .conf) -->
+      <!-- Подсказка, если хостер зарегистрировал IP как RU в RIPE и Cloudflare WARP тоже выдал пул (RU) -->
+      <div id="wgWarpRuBanner" class="dirty-bar hidden" style="margin:10px 18px 0;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.10)">
+        <div id="wgWarpRuText" class="section-sub" style="color:#fde68a"></div>
+        <div id="wgWarpRuActions" class="actions-row"></div>
+      </div>
+
+      <!-- Раскрывающийся отсек выбора источника WG (Авто-WARP, Нода кластера wg-mesh0 или Свой .conf) -->
       <div id="wgConfigDrawer" class="wg-drawer hidden">
         <div class="wg-src-tabs">
           <button id="wgTabWarpBtn" class="btn btn-sm btn-accent" type="button">☁️ Авто Cloudflare WARP</button>
+          <button id="wgTabPeerBtn" class="btn btn-sm" type="button">🔗 Через ноду кластера (wg-mesh0)</button>
           <button id="wgTabCustomBtn" class="btn btn-sm" type="button">📄 Свой WireGuard .conf</button>
         </div>
 
         <!-- Вкладка 1: Cloudflare WARP -->
         <div id="wgPaneWarp">
           <div class="section-sub" style="margin-bottom:10px">
-            Сервер автоматически зарегистрирует бесплатный профиль Cloudflare WARP и поднимет изолированный сетевой неймспейс <span class="mono-url">combain-warp</span> (MTU 1280). При сбое связи срабатывает Fail-Open на прямой IP ноды.
+            Сервер автоматически зарегистрирует бесплатный профиль Cloudflare WARP и поднимет изолированный сетевой неймспейс <span class="mono-url">combain-warp</span> (MTU 1280). Учтите: Cloudflare выдаёт страну выхода по RIPE-стране IP самого VPS.
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:680px">
             <div style="flex:1;min-width:240px">
@@ -857,6 +864,20 @@
               <input id="wgWarpLicenseInput" type="text" spellcheck="false" placeholder="напр. xxxxxxxx-xxxxxxxx-xxxxxxxx">
             </div>
             <button id="wgApplyWarpBtn" class="btn btn-wg" type="button">⚡ Подключить Cloudflare WARP</button>
+          </div>
+        </div>
+
+        <!-- Вкладка 2: Выход через соседнюю зарубежную ноду кластера (поверх wg-mesh0) -->
+        <div id="wgPanePeer" class="hidden">
+          <div class="section-sub" style="margin-bottom:10px">
+            Отправляет группы с тумблером <b>«Байпас WG»</b> по зашифрованному туннелю кластера <span class="mono-url">wg-mesh0</span> через выбранный зарубежный сервер Combain с чистым GeoIP (остальные группы «Прокси-адрес» остаются на родном IP этого сервера).
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:620px">
+            <div style="flex:1;min-width:240px">
+              <span class="mini-label">Целевая зарубежная нода кластера</span>
+              <select id="wgPeerNodeSelect"></select>
+            </div>
+            <button id="wgApplyPeerBtn" class="btn btn-accent" type="button">🔗 Выводить через эту ноду</button>
           </div>
         </div>
 
@@ -2040,14 +2061,16 @@
     if (st === "active" && mode !== "off") {
       var srcTitle = mode === "custom_wg"
         ? "Свой WireGuard"
-        : (wgLocal.warp_plus ? "Cloudflare WARP+" : "Cloudflare WARP");
+        : (mode === "mesh_peer"
+          ? ("Каскад wg-mesh0 → " + (wgLocal.peer_name || "Нода кластера"))
+          : (wgLocal.warp_plus ? "Cloudflare WARP+" : "Cloudflare WARP"));
       badgeEl.className = "badge b-ok";
       badgeEl.textContent = "🟢 Активен • " + srcTitle;
       var ipPart = wgLocal.exit_ip
         ? ("Выходной IP: " + wgLocal.exit_ip + (wgLocal.exit_country ? " (" + wgLocal.exit_country + ")" : ""))
-        : "Туннель поднят в netns combain-warp";
+        : "Туннель активен";
       var epPart = wgLocal.endpoint ? (" • Endpoint: " + wgLocal.endpoint) : "";
-      metaEl.textContent = ipPart + epPart + " • Группы в режиме «Байпас WG» выводятся через этот туннель.";
+      metaEl.textContent = ipPart + epPart + " • Группы в режиме «Байпас WG» выводятся через этот маршрут.";
     } else if (st === "degraded") {
       badgeEl.className = "badge b-warn";
       badgeEl.textContent = "🟠 Сбой туннеля (Fail-Open)";
@@ -2084,14 +2107,74 @@
       savedHint.classList.add("hidden");
     }
 
+    // Populate foreign exit peers for `mesh_peer` selector & RIPE-RU WARP warning banner
+    var peerCandidates = (allNodes || []).filter(function(n) {
+      return !n.is_local && n.role !== "ru_relay" && n.can_wg_peer !== false && n.wg_mode !== "mesh_peer";
+    });
+    var peerSel = document.getElementById("wgPeerNodeSelect");
+    var prevPeerVal = peerSel.value || (wgLocal && wgLocal.peer_node_id) || "";
+    peerSel.replaceChildren();
+    if (peerCandidates.length === 0) {
+      var optEmpty = el("option", "", "Нет доступных зарубежных exit-нод в кластере");
+      optEmpty.value = "";
+      peerSel.appendChild(optEmpty);
+      document.getElementById("wgApplyPeerBtn").disabled = true;
+    } else {
+      document.getElementById("wgApplyPeerBtn").disabled = false;
+      peerCandidates.forEach(function(p) {
+        var ccTag = p.country_code ? ("[" + p.country_code + "] ") : "";
+        var opt = el("option", "", ccTag + (p.name || p.node_id) + (p.public_ip ? (" — " + p.public_ip) : ""));
+        opt.value = p.node_id;
+        if (p.node_id === prevPeerVal) opt.selected = true;
+        peerSel.appendChild(opt);
+      });
+    }
+
+    var ruBanner = document.getElementById("wgWarpRuBanner");
+    var ruText = document.getElementById("wgWarpRuText");
+    var ruActs = document.getElementById("wgWarpRuActions");
+    ruActs.replaceChildren();
+    if (st === "active" && mode === "warp_auto" && String(wgLocal.exit_country || "").toUpperCase() === "RU") {
+      ruText.textContent = "⚠️ Хостер зарегистрировал IP этого сервера в RIPE как RU, поэтому бесплатный Cloudflare WARP выдал российский пул (" +
+        (wgLocal.exit_ip || "104.28.x.x") + " RU) — для Google Gemini регион останется RU. Переключите выход на зарубежную ноду кластера или свой WG .conf:";
+      var cleanPeer = peerCandidates.find(function(p) { return String(p.country_code || "").toUpperCase() !== "RU"; }) || peerCandidates[0];
+      if (cleanPeer) {
+        var pLabel = (cleanPeer.country_code ? ("[" + cleanPeer.country_code + "] ") : "") + (cleanPeer.name || cleanPeer.node_id);
+        var btnSwitchPeer = el("button", "btn btn-sm btn-accent", "🔗 Вывести через " + pLabel);
+        btnSwitchPeer.type = "button";
+        btnSwitchPeer.addEventListener("click", function(ev) {
+          wgTunnelAction(
+            { action: "set_mesh_peer", peer_node_id: cleanPeer.node_id },
+            ev.currentTarget,
+            "⏳ Переключение…",
+            "✓ Байпас WG переключён на ноду " + pLabel + "!"
+          );
+        });
+        ruActs.appendChild(btnSwitchPeer);
+      }
+      var btnOpenCustom = el("button", "btn btn-sm", "📄 Свой WG .conf");
+      btnOpenCustom.type = "button";
+      btnOpenCustom.addEventListener("click", function() {
+        wgConfigDrawerOpen = true;
+        wgActiveSourceTab = "custom";
+        renderWgCard();
+      });
+      ruActs.appendChild(btnOpenCustom);
+      ruBanner.classList.remove("hidden");
+    } else {
+      ruBanner.classList.add("hidden");
+    }
+
     document.getElementById("wgConfigDrawer").classList.toggle("hidden", !wgConfigDrawerOpen);
     document.getElementById("wgConfigToggleBtn").textContent = wgConfigDrawerOpen
       ? "⚙️ Скрыть настройки WG ▴"
-      : "⚙️ Настроить / Свой WG .conf ▾";
+      : "⚙️ Источник WG / Каскад ▾";
 
     document.getElementById("wgTabWarpBtn").classList.toggle("btn-accent", wgActiveSourceTab === "warp");
+    document.getElementById("wgTabPeerBtn").classList.toggle("btn-accent", wgActiveSourceTab === "peer");
     document.getElementById("wgTabCustomBtn").classList.toggle("btn-accent", wgActiveSourceTab === "custom");
     document.getElementById("wgPaneWarp").classList.toggle("hidden", wgActiveSourceTab !== "warp");
+    document.getElementById("wgPanePeer").classList.toggle("hidden", wgActiveSourceTab !== "peer");
     document.getElementById("wgPaneCustom").classList.toggle("hidden", wgActiveSourceTab !== "custom");
   }
 
@@ -2656,10 +2739,25 @@
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
   });
+  document.getElementById("wgTabPeerBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "peer";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
   document.getElementById("wgTabCustomBtn").addEventListener("click", function() {
     wgActiveSourceTab = "custom";
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
+  });
+  document.getElementById("wgApplyPeerBtn").addEventListener("click", function(e) {
+    var peerNid = document.getElementById("wgPeerNodeSelect").value;
+    if (!peerNid) {
+      document.getElementById("wgActionErr").textContent = "Выберите зарубежную ноду кластера.";
+      return;
+    }
+    wgTunnelAction({ action: "set_mesh_peer", peer_node_id: peerNid }, e.currentTarget, "⏳ Подключение каскада…", "✓ Выход Байпас WG переключён на выбранную ноду кластера!", function() {
+      wgConfigDrawerOpen = false;
+    });
   });
   document.getElementById("wgQuickWarpBtn").addEventListener("click", function(e) {
     wgTunnelAction({ action: "enable_warp", license_key: "" }, e.currentTarget, "⏳ Подключение WARP…", "✓ Cloudflare WARP подключён!");

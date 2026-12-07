@@ -92,6 +92,7 @@ from ..py_helpers.warp_manager import (
     check_wg_tunnel_health,
     disable_wg_tunnel,
     enable_custom_wg_tunnel,
+    enable_mesh_peer_tunnel,
     enable_warp_tunnel,
     get_local_wg_state,
     reconcile_local_dns_routing,
@@ -2672,6 +2673,12 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     "is_cdn": bool(int(n.get("is_cdn") or 0)),
                     "is_local": is_loc,
                     "can_jump": can_jump,
+                    "can_wg_peer": bool(
+                        not is_loc
+                        and n["role"] != "ru_relay"
+                        and str(n.get("wg_mode") or "off") != "mesh_peer"
+                        and (str(n.get("mesh_ip") or "").strip() or str(n.get("public_ip") or "").strip())
+                    ),
                     "wg_mode": wg_local["mode"] if is_loc else str(n.get("wg_mode") or "off"),
                     "wg_status": wg_local["status"] if is_loc else str(n.get("wg_status") or "off"),
                     "wg_exit_ip": wg_local["exit_ip"] if is_loc else str(n.get("wg_exit_ip") or ""),
@@ -2972,6 +2979,31 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     own_ips=own_ips,
                     trace_prober=ctx.warp_trace_prober,
                     netns_applier=ctx.warp_netns_applier,
+                )
+            elif action == "set_mesh_peer":
+                peer_nid = str(data.get("peer_node_id") or "").strip()
+                if not peer_nid or peer_nid == self.server.local_node_id:
+                    raise ValueError("Выберите соседнюю зарубежную ноду кластера.")
+                peer = self.server.db.get_node(peer_nid)
+                if not peer or int(peer.get("deleted") or 0) != 0:
+                    raise ValueError("Выбранная нода кластера не найдена.")
+                if str(peer.get("role") or "exit") == "ru_relay":
+                    raise ValueError("Транзитный РФ-релей нельзя использовать как выход Байпас WG.")
+                if str(peer.get("wg_mode") or "off") == "mesh_peer":
+                    raise ValueError(
+                        f"На ноде «{peer.get('name')}» уже включён каскад на другую ноду — избегаем петли маршрутизации."
+                    )
+                target_ip = str(peer.get("mesh_ip") or peer.get("public_ip") or "").strip()
+                if not target_ip:
+                    raise ValueError("У выбранной ноды не определён IP-адрес в кластере wg-mesh0.")
+                wg_state = enable_mesh_peer_tunnel(
+                    ctx.state_dir,
+                    peer_node_id=peer_nid,
+                    peer_name=str(peer.get("name") or peer_nid),
+                    peer_target_ip=target_ip,
+                    peer_public_ip=str(peer.get("public_ip") or target_ip),
+                    peer_country=str(peer.get("country_code") or ""),
+                    role=role,
                 )
             elif action == "disable":
                 wg_state = disable_wg_tunnel(ctx.state_dir, role=role)

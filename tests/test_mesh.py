@@ -1917,6 +1917,7 @@ class TestCombainMesh(unittest.TestCase):
                 country_code="US",
                 country_locked=1,
                 public_ip="80.66.75.131",
+                mesh_ip="10.99.0.1",
                 base_domain="usa.example.net",
                 dns_domain="dns.usa.example.net",
                 admin_path="adm-usa-secret",
@@ -1928,6 +1929,7 @@ class TestCombainMesh(unittest.TestCase):
                 country_code="DE",
                 country_locked=1,
                 public_ip="199.242.187.5",
+                mesh_ip="10.99.0.2",
                 base_domain="german.example.net",
                 dns_domain="dns.german.example.net",
                 admin_path="adm-de-different",
@@ -2080,6 +2082,22 @@ class TestCombainMesh(unittest.TestCase):
                 body=json.dumps({"action": "check"}).encode(),
             )
             self.assertIn(r"^gemini\.google\.com$ 10.200.99.2:14443", usa_sni_conf.read_text(encoding="utf-8"))
+
+            # 6b. Switch WG Bypass source on USA to foreign cluster peer `node-de` (`10.99.0.2:443`) ->
+            # Gemini routes directly over wg-mesh0 `10.99.0.2:443` while OpenAI stays `*:443`!
+            st_peer_wg, _, raw_peer_wg = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"action": "set_mesh_peer", "peer_node_id": "node-de"}).encode(),
+            )
+            self.assertEqual(st_peer_wg, 200)
+            peer_wg_body = json.loads(raw_peer_wg)
+            self.assertEqual(peer_wg_body["wg_local"]["mode"], "mesh_peer")
+            self.assertEqual(peer_wg_body["wg_local"]["exit_country"], "DE")
+            sni_mesh_peer = usa_sni_conf.read_text(encoding="utf-8")
+            self.assertIn(r"^gemini\.google\.com$ 10.99.0.2:443", sni_mesh_peer)
+            self.assertIn(r"^chatgpt\.com$ *:443", sni_mesh_peer)
 
             # 7. Sync LWW delta to GERMAN: catalog (Dev Tools + windsurf.com) is shared,
             # while GERMAN keeps its own independent toggle (`google_gemini == "proxy"`)!

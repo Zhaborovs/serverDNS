@@ -595,7 +595,7 @@ def render_sniproxy_warp_conf(wg_domains: list[str], dns_servers: list[str] | No
         f"{ns_lines}\n"
         "    mode ipv4_only\n"
         "}\n\n"
-        f"listener {SNIPROXY_WARP_LISTEN} {{\n"
+        f"listener 0.0.0.0:{SNIPROXY_WARP_PORT} {{\n"
         "    proto tls\n"
         "    table warp_sni\n"
         "}\n\n"
@@ -631,7 +631,7 @@ def get_local_wg_state(state_dir: Path, *, role: str = "exit") -> dict[str, Any]
             profile = {}
 
     mode = str(saved.get("mode") or "off")
-    if mode not in ("off", "warp_auto", "custom_wg"):
+    if mode not in ("off", "warp_auto", "custom_wg", "mesh_peer"):
         mode = "off"
     status = str(saved.get("status") or "off")
     if status not in ("off", "active", "degraded", "error"):
@@ -646,8 +646,10 @@ def get_local_wg_state(state_dir: Path, *, role: str = "exit") -> dict[str, Any]
         "status": status,
         "exit_ip": str(saved.get("exit_ip") or ""),
         "exit_country": str(saved.get("exit_country") or ""),
-        "warp_plus": bool(profile.get("warp_plus") or saved.get("warp_plus")),
+        "warp_plus": bool(profile.get("warp_plus") or saved.get("warp_plus")) if mode == "warp_auto" else False,
         "endpoint": str(saved.get("endpoint") or profile.get("endpoint") or ""),
+        "peer_node_id": str(saved.get("peer_node_id") or ""),
+        "peer_name": str(saved.get("peer_name") or ""),
         "last_error": str(saved.get("last_error") or ""),
         "has_custom_conf": custom_conf_path.is_file() or profile.get("provider") == "custom_wg",
     }
@@ -960,15 +962,80 @@ def disable_wg_tunnel(
     return get_local_wg_state(state_dir, role=role)
 
 
+def _probe_tcp_endpoint(endpoint: str, timeout_sec: float = 3.0) -> tuple[bool, str]:
+    """Verify TCP reachability of `<host_or_ip>:<port>` (e.g. `10.99.0.2:443` over `wg-mesh0`)."""
+    parsed = urllib.parse.urlsplit(f"//{endpoint.strip()}")
+    host = (parsed.hostname or "").strip()
+    port = parsed.port or 443
+    if not host:
+        return False, "Некорректный адрес ноды кластера."
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec):
+            return True, ""
+    except Exception as exc:
+        return False, f"Порт {host}:{port} ноды кластера не отвечает ({exc})."
+
+
+def enable_mesh_peer_tunnel(
+    state_dir: Path,
+    *,
+    peer_node_id: str,
+    peer_name: str,
+    peer_target_ip: str,
+    peer_public_ip: str,
+    peer_country: str,
+    role: str = "exit",
+    tcp_prober: Callable[[str], tuple[bool, str]] | None = None,
+    netns_teardown: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Route `🟣 Байпас WG` groups over Combain's encrypted `wg-mesh0` tunnel directly to a clean foreign Combain
+    `exit` peer (`<peer_mesh_ip>:443`), tearing down any unused local `combain-warp` netns.
+    Ideal when a VPS hoster registered a `RU` RIPE geofeed causing Cloudflare WARP to also assign a `(RU)` pool.
+    """
+    clean_ip = (peer_target_ip or "").strip().split("/")[0].strip().strip("[]")
+    ip_obj = ipaddress.ip_address(clean_ip)
+    ep = f"[{ip_obj.compressed}]:443" if ip_obj.version == 6 else f"{ip_obj.compressed}:443"
+
+    teardown = netns_teardown or (_tear_down_netns_linux if _is_linux_root_runtime() else None)
+    if teardown is not None:
+        try:
+            teardown(state_dir)
+        except Exception:
+            pass
+
+    prober = tcp_prober or (_probe_tcp_endpoint if _is_linux_root_runtime() else None)
+    ok = True
+    err_msg = ""
+    if prober is not None:
+        ok, err_msg = prober(ep)
+
+    state_obj = {
+        "mode": "mesh_peer",
+        "status": "active" if ok else "degraded",
+        "exit_ip": (peer_public_ip or clean_ip).strip(),
+        "exit_country": (peer_country or "").strip().upper()[:2],
+        "warp_plus": False,
+        "endpoint": ep,
+        "peer_node_id": (peer_node_id or "").strip(),
+        "peer_name": (peer_name or "").strip(),
+        "last_error": "" if ok else (err_msg or "Соседняя нода кластера недоступна по порту 443 (активен Fail-Open)."),
+        "updated_at": int(time.time() * 1000),
+    }
+    _save_local_wg_state(state_dir, state_obj)
+    return get_local_wg_state(state_dir, role=role)
+
+
 def check_wg_tunnel_health(
     state_dir: Path,
     *,
     role: str = "exit",
     trace_prober: Callable[[], tuple[bool, dict[str, str], str]] | None = None,
+    tcp_prober: Callable[[str], tuple[bool, str]] | None = None,
     netns_applier: Callable[[Path, dict[str, Any], str], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """
-    Probe active WG/WARP tunnel health (used by both Web Admin `[Проверить]` button and 45s watchdog).
+    Probe active WG/WARP or `mesh_peer` tunnel health (used by both Web Admin `[Проверить]` button and 45s watchdog).
     Attempts 1 automatic self-heal on failure. Returns `(wg_local_state, status_transitioned)`.
     """
     cur = get_local_wg_state(state_dir, role=role)
@@ -976,6 +1043,28 @@ def check_wg_tunnel_health(
         return cur, False
 
     prev_status = cur["status"]
+
+    if cur["mode"] == "mesh_peer":
+        p_tcp = tcp_prober or (_probe_tcp_endpoint if _is_linux_root_runtime() else None)
+        if p_tcp is None:
+            return cur, False
+        ok, err_msg = p_tcp(cur["endpoint"])
+        new_status = "active" if ok else "degraded"
+        state_obj = {
+            "mode": "mesh_peer",
+            "status": new_status,
+            "exit_ip": cur["exit_ip"],
+            "exit_country": cur["exit_country"],
+            "warp_plus": False,
+            "endpoint": cur["endpoint"],
+            "peer_node_id": cur.get("peer_node_id", ""),
+            "peer_name": cur.get("peer_name", ""),
+            "last_error": "" if ok else (err_msg or "Соседняя нода кластера не отвечает по wg-mesh0 :443."),
+            "updated_at": int(time.time() * 1000),
+        }
+        _save_local_wg_state(state_dir, state_obj)
+        return get_local_wg_state(state_dir, role=role), (prev_status != new_status)
+
     prober = trace_prober or (_probe_netns_trace_linux if _is_linux_root_runtime() else None)
     applier = netns_applier or (_bring_up_netns_linux if _is_linux_root_runtime() else None)
 
@@ -1101,6 +1190,7 @@ def render_main_sniproxy_conf(
     reality_port: int = 0,
     reality_sni: str = "",
     geo_upstream: str = "*:443",
+    wg_upstream: str = SNIPROXY_WARP_LISTEN,
     wg_domains: list[str] | None = None,
     proxy_domains: list[str] | None = None,
 ) -> str:
@@ -1129,13 +1219,13 @@ def render_main_sniproxy_conf(
         synth_rules = "    # SERVER_IP еще не определен (синтетический псевдо-SNI пропущен)"
 
     if reality_port and reality_sni and reality_sni != base_domain:
-        wl_rules = f"    (^|\\.){re.escape(reality_sni)}$ 127.0.0.1:{reality_port}"
+        wl_rules = _format_sniproxy_domain_rules([reality_sni], f"127.0.0.1:{reality_port}")
     else:
         wl_rules = "    # Режим максимальной маскировки: снаружи открыт только 443/tcp (Nginx + Direct-XHTTP/WS)"
 
     if wg_domains:
-        # Strictly NO proxy_protocol between main sniproxy and sniproxy-warp!
-        warp_rules = _format_sniproxy_domain_rules(wg_domains, SNIPROXY_WARP_LISTEN)
+        # Strictly NO proxy_protocol between main sniproxy and sniproxy-warp / peer sniproxy!
+        warp_rules = _format_sniproxy_domain_rules(wg_domains, wg_upstream or SNIPROXY_WARP_LISTEN)
     else:
         warp_rules = "    # Направления в режиме «Байпас WG» на этой ноде не активны"
 
@@ -1166,6 +1256,27 @@ def render_main_sniproxy_conf(
     return rendered
 
 
+def _sniproxy_supports_test_flag(sniproxy_bin: str) -> bool:
+    """Check whether this `sniproxy` binary supports `-t` (Ubuntu 24.04's `0.6.x` package does NOT have `-t`!)."""
+    try:
+        help_res = subprocess.run([sniproxy_bin, "-h"], capture_output=True, text=True, timeout=3, check=False)
+        combined = f"{help_res.stdout or ''}\n{help_res.stderr or ''}"
+        return "-t" in combined
+    except Exception:
+        return False
+
+
+def _sniproxy_supports_proxy_protocol(sniproxy_bin: str, pp_conf_path: Path) -> bool:
+    """Match `04_sniproxy.sh`: test with `-t` if supported, else inspect binary bytes for `proxy_protocol`."""
+    if _sniproxy_supports_test_flag(sniproxy_bin):
+        chk = subprocess.run([sniproxy_bin, "-c", str(pp_conf_path), "-t"], capture_output=True, timeout=5, check=False)
+        return chk.returncode == 0
+    try:
+        return b"proxy_protocol" in Path(sniproxy_bin).read_bytes()
+    except Exception:
+        return True
+
+
 def _reload_sniproxy_unit(
     unit_name: str,
     conf_path: Path,
@@ -1174,13 +1285,13 @@ def _reload_sniproxy_unit(
     defer_restart: bool = False,
 ) -> bool:
     """
-    Validate `sniproxy -c <conf> -t` if binary exists, then restart `unit_name` when config changed or inactive.
-    Note: upstream `dlundquist/sniproxy` (Ubuntu 24.04) does NOT reload config on `SIGHUP`!
+    Validate `sniproxy -c <conf> -t` ONLY if binary actually supports `-t`, then restart `unit_name`.
+    Note: upstream `dlundquist/sniproxy` (Ubuntu 24.04) has neither `-t` nor `SIGHUP` config reload!
     When `defer_restart=True` (invoked inside an HTTP response riding over main `:443` `sniproxy`),
     the restart is detached by 0.35s so the Web Admin HTTP 200 JSON response finishes cleanly first.
     """
     sniproxy_bin = shutil.which("sniproxy")
-    if sniproxy_bin and os.path.isfile(sniproxy_bin):
+    if sniproxy_bin and os.path.isfile(sniproxy_bin) and _sniproxy_supports_test_flag(sniproxy_bin):
         chk = subprocess.run([sniproxy_bin, "-c", str(conf_path), "-t"], capture_output=True, timeout=5, check=False)
         if chk.returncode != 0:
             return False
@@ -1203,8 +1314,8 @@ def _reload_sniproxy_unit(
         )
         return True
 
-    subprocess.run(["systemctl", "restart", unit_name], capture_output=True, timeout=10, check=False)
-    return True
+    res = subprocess.run(["systemctl", "restart", unit_name], capture_output=True, timeout=10, check=False)
+    return res.returncode == 0
 
 
 def reconcile_local_dns_routing(
@@ -1238,6 +1349,11 @@ def reconcile_local_dns_routing(
         role = str((node or {}).get("role") or env_map.get("MESH_ROLE") or "exit")
         wg_local = get_local_wg_state(state_dir, role=role)
         wg_active = wg_local["mode"] != "off" and wg_local["status"] == "active"
+        wg_upstream_target = (
+            str(wg_local.get("endpoint") or SNIPROXY_WARP_LISTEN)
+            if wg_local["mode"] == "mesh_peer"
+            else SNIPROXY_WARP_LISTEN
+        )
 
         compiled = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_active)
         wg_domains = compiled["wg_domains"]
@@ -1250,7 +1366,7 @@ def reconcile_local_dns_routing(
         base_domain = str(env_map.get("BASE_DOMAIN") or (node or {}).get("base_domain") or "").strip()
         dns_domain = str(env_map.get("DNS_DOMAIN") or (node or {}).get("dns_domain") or base_domain).strip()
 
-        # 1. Update sniproxy-warp.conf inside state_dir/warp/
+        # 1. Update sniproxy-warp.conf inside state_dir/warp/ (for netns modes warp_auto / custom_wg)
         warp_dir = state_dir / "warp"
         warp_dir.mkdir(parents=True, exist_ok=True)
         profile_dns = ["1.1.1.1", "1.0.0.1"]
@@ -1263,18 +1379,25 @@ def reconcile_local_dns_routing(
             except Exception:
                 pass
         sni_warp_path = warp_dir / "sniproxy-warp.conf"
-        prev_warp_txt = sni_warp_path.read_text(encoding="utf-8", errors="ignore") if sni_warp_path.is_file() else ""
-        new_warp_txt = render_sniproxy_warp_conf(wg_domains, profile_dns)
+        sni_warp_hash_file = warp_dir / "sniproxy-warp.applied_sha256"
+        new_warp_txt = render_sniproxy_warp_conf(wg_domains if wg_local["mode"] != "mesh_peer" else [], profile_dns)
+        new_warp_hash = hashlib.sha256(new_warp_txt.encode("utf-8")).hexdigest()
+        applied_warp_hash = (
+            sni_warp_hash_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if sni_warp_hash_file.is_file()
+            else ""
+        )
         sni_warp_tmp = warp_dir / "sniproxy-warp.conf.tmp"
         sni_warp_tmp.write_text(new_warp_txt, encoding="utf-8")
         os.replace(sni_warp_tmp, sni_warp_path)
-        if wg_active and _is_linux_root_runtime():
-            _reload_sniproxy_unit(
+        if wg_active and wg_local["mode"] in ("warp_auto", "custom_wg") and _is_linux_root_runtime():
+            if _reload_sniproxy_unit(
                 "combain-sniproxy-warp.service",
                 sni_warp_path,
-                config_changed=(new_warp_txt != prev_warp_txt),
+                config_changed=(new_warp_hash != applied_warp_hash),
                 defer_restart=False,
-            )
+            ):
+                sni_warp_hash_file.write_text(new_warp_hash + "\n", encoding="utf-8")
 
         # 2. Push AdGuard Home DNS rewrite rules (live HTTP API first, YAML fallback if :3000 is cold)
         agh_applied_mode = "skipped"
@@ -1319,7 +1442,12 @@ def reconcile_local_dns_routing(
             Path("/etc/sniproxy.conf") if _is_linux_root_runtime() else None
         )
         if eff_sni_path is not None and base_domain and tpl_path.is_file():
-            prev_main_txt = eff_sni_path.read_text(encoding="utf-8", errors="ignore") if eff_sni_path.is_file() else ""
+            sni_main_hash_file = state_dir / "warp" / "sniproxy-main.applied_sha256"
+            applied_main_hash = (
+                sni_main_hash_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if sni_main_hash_file.is_file()
+                else ""
+            )
             use_pp = env_map.get("SNIPROXY_PP_ACTIVE", "1") != "0"
             geo_upstream = _resolve_cascade_upstream(state_dir, role)
             rendered_main = render_main_sniproxy_conf(
@@ -1336,6 +1464,7 @@ def reconcile_local_dns_routing(
                 reality_port=int(env_map.get("XRAY_DIRECT_REALITY_PORT") or 0),
                 reality_sni=str(env_map.get("REALITY_SNI") or ""),
                 geo_upstream=geo_upstream,
+                wg_upstream=wg_upstream_target,
                 wg_domains=wg_domains,
                 proxy_domains=proxy_domains,
             )
@@ -1345,8 +1474,7 @@ def reconcile_local_dns_routing(
             final_main_txt = rendered_main
             sniproxy_bin = shutil.which("sniproxy")
             if sniproxy_bin and os.path.isfile(sniproxy_bin) and use_pp:
-                chk_pp = subprocess.run([sniproxy_bin, "-c", str(cand_tmp), "-t"], capture_output=True, timeout=5, check=False)
-                if chk_pp.returncode != 0:
+                if not _sniproxy_supports_proxy_protocol(sniproxy_bin, cand_tmp):
                     rendered_plain = render_main_sniproxy_conf(
                         tpl_path=tpl_path,
                         base_domain=base_domain,
@@ -1361,18 +1489,22 @@ def reconcile_local_dns_routing(
                         reality_port=int(env_map.get("XRAY_DIRECT_REALITY_PORT") or 0),
                         reality_sni=str(env_map.get("REALITY_SNI") or ""),
                         geo_upstream=geo_upstream,
+                        wg_upstream=wg_upstream_target,
                         wg_domains=wg_domains,
                         proxy_domains=proxy_domains,
                     )
                     cand_tmp.write_text(rendered_plain, encoding="utf-8")
                     final_main_txt = rendered_plain
+            new_main_hash = hashlib.sha256(final_main_txt.encode("utf-8")).hexdigest()
             os.replace(cand_tmp, eff_sni_path)
             sni_applied = _reload_sniproxy_unit(
                 "sniproxy.service",
                 eff_sni_path,
-                config_changed=(final_main_txt != prev_main_txt),
+                config_changed=(new_main_hash != applied_main_hash),
                 defer_restart=defer_main_sniproxy_restart,
             )
+            if sni_applied:
+                sni_main_hash_file.write_text(new_main_hash + "\n", encoding="utf-8")
 
         return {
             "wg_active": wg_active,

@@ -246,22 +246,24 @@ with MeshDB(db_file) as db:
     comp = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_act)
     warp_dir = state_dir / "warp"
     warp_dir.mkdir(parents=True, exist_ok=True)
-    (warp_dir / "sniproxy-warp.conf").write_text(render_sniproxy_warp_conf(comp["wg_domains"]), encoding="utf-8")
-    print(json.dumps({"wg": comp["wg_domains"], "proxy": comp["proxy_domains"]}))
+    wg_target = str(wg_st.get("endpoint") or "10.200.99.2:14443") if wg_st["mode"] == "mesh_peer" else "10.200.99.2:14443"
+    (warp_dir / "sniproxy-warp.conf").write_text(render_sniproxy_warp_conf(comp["wg_domains"] if wg_st["mode"] != "mesh_peer" else []), encoding="utf-8")
+    print(json.dumps({"wg": comp["wg_domains"], "proxy": comp["proxy_domains"], "wg_target": wg_target}))
 PYEOF
 )"
         if [[ -n "$compiled_json" ]]; then
-            local wg_doms_txt="" proxy_doms_txt=""
+            local wg_doms_txt="" proxy_doms_txt="" wg_target_addr="10.200.99.2:14443"
             wg_doms_txt="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("wg",[])))' "$compiled_json" 2>/dev/null || true)"
             proxy_doms_txt="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("proxy",[])))' "$compiled_json" 2>/dev/null || true)"
+            wg_target_addr="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("wg_target","10.200.99.2:14443"))' "$compiled_json" 2>/dev/null || echo '10.200.99.2:14443')"
             if [[ -n "$wg_doms_txt" ]]; then
                 warp_rules=""
                 while IFS= read -r w_dom; do
                     [[ -z "$w_dom" ]] && continue
                     local w_esc
                     w_esc="$(_sniproxy_escape_regex "$w_dom")"
-                    warp_rules+="    ^${w_esc}\$ 10.200.99.2:14443"$'\n'
-                    warp_rules+="    .*\\.${w_esc}\$ 10.200.99.2:14443"$'\n'
+                    warp_rules+="    ^${w_esc}\$ ${wg_target_addr}"$'\n'
+                    warp_rules+="    .*\\.${w_esc}\$ ${wg_target_addr}"$'\n'
                 done <<< "$wg_doms_txt"
             fi
             if [[ -n "$proxy_doms_txt" ]]; then
