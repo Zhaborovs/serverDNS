@@ -1541,6 +1541,210 @@ class TestCombainMesh(unittest.TestCase):
             db_a.close()
             db_b.close()
 
+    def test_multi_inbound_xui_unique_email_and_twoway_https_mesh_register(self) -> None:
+        """
+        Regression test for:
+        1) `sqlite3.IntegrityError: UNIQUE constraint failed: client_traffics.email` when 3x-ui has 4 VLESS inbounds
+           and `client_traffics.email` enforces a global UNIQUE constraint across all inbounds.
+        2) Two-way `POST /api/v1/client/mesh-register` (HMAC-SHA256 authenticated on both :8443 and :8445)
+           automatically reconciling the joining server's `wg_pubkey` into the old server's `wg-mesh0.conf`
+           and returning the old server's full users/DNS/nodes delta signed with `MESH_SECRET`.
+        """
+        from scripts.mesh.mesh_sync import (
+            MESH_REGISTER_HTTPS_PATH,
+            MeshSyncEngine,
+            sign_mesh_request,
+            sync_local_xui_clients,
+            verify_mesh_request,
+        )
+
+        # --- Part 1: 4 VLESS inbounds with global UNIQUE(email) on client_traffics ---
+        xui_path = self.tmpdir / "multi_inb_xui.db"
+        conn = sqlite3.connect(str(xui_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE inbounds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    protocol TEXT,
+                    settings TEXT
+                );
+                CREATE TABLE client_traffics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inbound_id INTEGER,
+                    enable INTEGER,
+                    email TEXT UNIQUE,
+                    up INTEGER,
+                    down INTEGER,
+                    expiry_time INTEGER,
+                    total INTEGER,
+                    reset INTEGER,
+                    last_online INTEGER,
+                    all_time INTEGER
+                );
+                """
+            )
+            for idx, base_email in enumerate(("vk-xhttp", "vk-ws", "ya-xhttp", "ya-ws"), start=1):
+                settings = json.dumps({"clients": [{"id": f"admin-{idx}", "email": base_email}]})
+                conn.execute("INSERT INTO inbounds (protocol, settings) VALUES ('vless', ?)", (settings,))
+                conn.execute(
+                    "INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset) "
+                    "VALUES (?, 1, ?, 0, 0, 0, 0, 0)",
+                    (idx, base_email),
+                )
+            # Pre-seed an orphan row on inbound 3 to prove existing `mesh_owner` never triggers UNIQUE crash
+            conn.execute(
+                "INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset) "
+                "VALUES (3, 1, 'mesh_owner', 0, 0, 0, 0, 0)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        old_db = MeshDB(self.tmpdir / "old_usa.db")
+        new_db = MeshDB(self.tmpdir / "new_eu.db")
+        wg_conf_old = self.tmpdir / "wg-mesh0.conf"
+        wg_conf_old.write_text(
+            "[Interface]\nAddress = 10.99.0.1/24\nListenPort = 51829\nPrivateKey = AAAA_OLD_PRIV\n",
+            encoding="utf-8",
+        )
+
+        secret = "cluster-shared-secret-2026-xyz"
+        srv_old = None
+        try:
+            old_node = old_db.upsert_node(
+                node_id="node-usa",
+                name="USA",
+                role="exit",
+                public_ip="80.66.75.131",
+                country_code="US",
+                country_locked=1,
+                mesh_ip="10.99.0.1",
+                base_domain="usa.example.net",
+                dns_domain="dns.usa.example.net",
+                wg_pubkey="PUBKEY_USA_11111111111111111111111111111111=",
+                wg_port=51829,
+                status="online",
+            )
+            owner = old_db.create_user(username="owner", max_devices=5)
+            friend = old_db.create_user(username="friend", max_devices=3)
+
+            # Must sync both users across all 4 VLESS inbounds without UNIQUE constraint error!
+            cnt1 = sync_local_xui_clients(old_db, xui_db_path=xui_path)
+            self.assertEqual(cnt1, 2)
+            # Idempotent second run + after disabling one user
+            old_db.set_user_enabled("friend", False)
+            cnt2 = sync_local_xui_clients(old_db, xui_db_path=xui_path)
+            self.assertEqual(cnt2, 1)
+
+            chk = sqlite3.connect(str(xui_path))
+            try:
+                rows = chk.execute(
+                    "SELECT inbound_id, email, enable FROM client_traffics WHERE email LIKE 'mesh_%' ORDER BY inbound_id, email"
+                ).fetchall()
+                enabled_owner = [r for r in rows if r[1].startswith("mesh_owner") and r[2] == 1]
+                disabled_friend = [r for r in rows if r[1].startswith("mesh_friend") and r[2] == 0]
+                self.assertEqual(len(enabled_owner), 4)
+                self.assertEqual(len(disabled_friend), 4)
+            finally:
+                chk.close()
+
+            # --- Part 2: Two-way HTTPS `/api/v1/client/mesh-register` auto-registers new WG peer ---
+            eng_old = MeshSyncEngine(
+                old_db,
+                old_node["node_id"],
+                secret,
+                xui_db_path=xui_path,
+                wg_conf_path=wg_conf_old,
+            )
+            srv_old = MeshAPIServer(
+                old_db,
+                old_node["node_id"],
+                secret,
+                bind_host="127.0.0.1",
+                port=0,
+                sync_engine=eng_old,
+            )
+            srv_old.start()
+            base_url = f"http://127.0.0.1:{srv_old.actual_port}"
+
+            new_node = new_db.upsert_node(
+                node_id="node-nl",
+                name="Netherlands",
+                role="exit",
+                public_ip="185.10.20.30",
+                country_code="NL",
+                mesh_ip="10.99.0.2",
+                base_domain="nl.example.net",
+                dns_domain="dns.nl.example.net",
+                wg_pubkey="PUBKEY_NL_222222222222222222222222222222222=",
+                wg_port=51829,
+                status="online",
+            )
+
+            reg_payload = {
+                "sender_node_id": new_node["node_id"],
+                "since_ms": 0,
+                "delta": new_db.export_delta(0),
+            }
+            reg_body = json.dumps(reg_payload, separators=(",", ":")).encode("utf-8")
+            sig, ts_str = sign_mesh_request(secret, "POST", MESH_REGISTER_HTTPS_PATH, reg_body)
+
+            # Verify wrong secret is rejected with 401
+            bad_sig, _ = sign_mesh_request("wrong-secret", "POST", MESH_REGISTER_HTTPS_PATH, reg_body)
+            st_bad, _, _ = _http_request(
+                f"{base_url}{MESH_REGISTER_HTTPS_PATH}",
+                method="POST",
+                body=reg_body,
+                headers={"X-Mesh-Sig": bad_sig, "X-Mesh-Timestamp": ts_str, "X-Combain-Tls-Port": "8445"},
+            )
+            self.assertEqual(st_bad, 401)
+
+            # Valid HMAC succeeds even on port :8445 (`SynthSni` IP listener)!
+            st_ok, resp_hdrs, resp_raw = _http_request(
+                f"{base_url}{MESH_REGISTER_HTTPS_PATH}",
+                method="POST",
+                body=reg_body,
+                headers={
+                    "X-Mesh-Sig": sig,
+                    "X-Mesh-Timestamp": ts_str,
+                    "X-Mesh-Node-Id": new_node["node_id"],
+                    "X-Combain-Tls-Port": "8445",
+                },
+            )
+            self.assertEqual(st_ok, 200)
+            hdr_ci = {k.lower(): v for k, v in resp_hdrs.items()}
+            self.assertTrue(
+                verify_mesh_request(
+                    secret,
+                    "RESP",
+                    MESH_REGISTER_HTTPS_PATH,
+                    resp_raw,
+                    hdr_ci.get("x-mesh-sig"),
+                    hdr_ci.get("x-mesh-timestamp"),
+                )
+            )
+
+            # Old server automatically added New Server to its mesh.db AND its wg-mesh0.conf!
+            self.assertIsNotNone(old_db.get_node("node-nl"))
+            wg_text = wg_conf_old.read_text(encoding="utf-8")
+            self.assertIn("PublicKey = PUBKEY_NL_222222222222222222222222222222222=", wg_text)
+            self.assertIn("AllowedIPs = 10.99.0.2/32", wg_text)
+            self.assertIn("Endpoint = 185.10.20.30:51829", wg_text)
+
+            # New server merges returned delta and immediately gets `owner` user from Old server!
+            resp_json = json.loads(resp_raw.decode("utf-8"))
+            new_db.merge_delta(resp_json["delta"])
+            self.assertEqual(new_db.get_user_by_username("owner")["uuid"], owner["uuid"])
+            self.assertEqual(new_db.get_node("node-usa")["base_domain"], "usa.example.net")
+        finally:
+            if "eng_old" in locals():
+                eng_old.stop()
+            if srv_old is not None:
+                srv_old.stop()
+            old_db.close()
+            new_db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

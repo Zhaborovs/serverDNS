@@ -956,29 +956,32 @@ mod_mesh_join_by_invite() {
     peers_lines="$(python3 -c "
 import json, sys
 for p in json.loads(sys.argv[1]).get('peers', []):
-    print('|'.join(str(p.get(k,'')) for k in ('node_id','name','role','public_ip','mesh_ip','wg_port','wg_pubkey')))
+    print('|'.join(str(p.get(k,'')) for k in ('node_id','name','role','public_ip','mesh_ip','wg_port','wg_pubkey','base_domain')))
 " "$parsed_json")"
-    while IFS='|' read -r p_id p_name p_role p_pubip p_mip p_wgp p_wgpub; do
+    while IFS='|' read -r p_id p_name p_role p_pubip p_mip p_wgp p_wgpub p_bdom; do
         [[ -z "$p_mip" ]] && continue
         if [[ -n "$p_wgpub" && -n "$p_pubip" ]]; then
             _mesh_wg_add_peer "$p_wgpub" "$p_mip" "${p_pubip}:${p_wgp:-51829}"
         fi
-        python3 "$py_bin" join-peer \
-            --state-dir "${STATE_DIR}" \
-            --peer-node-id "$p_id" \
-            --name "$p_name" \
-            --role "${p_role:-exit}" \
-            --public-ip "$p_pubip" \
-            --mesh-ip "$p_mip" \
-            --wg-pubkey "$p_wgpub" \
-            --wg-port "${p_wgp:-51829}" \
-            --no-sync >/dev/null || true
+        local jp_args=(
+            join-peer
+            --state-dir "${STATE_DIR}"
+            --peer-node-id "$p_id"
+            --name "$p_name"
+            --role "${p_role:-exit}"
+            --public-ip "$p_pubip"
+            --mesh-ip "$p_mip"
+            --wg-pubkey "$p_wgpub"
+            --wg-port "${p_wgp:-51829}"
+            --no-sync
+        )
+        [[ -n "$p_bdom" ]] && jp_args+=(--base-domain "$p_bdom")
+        python3 "$py_bin" "${jp_args[@]}" >/dev/null || true
     done <<< "$peers_lines"
 
     _mesh_install_systemd
     python3 "$py_bin" sync-now --state-dir "${STATE_DIR}" || true
-    log_ok "Нода '${in_name}' (роль: ${resolved_role}, Mesh IP: ${assigned_ip}) подключена к кластеру!"
-    log_info "На старом сервере добавьте WG PubKey этой ноды (если еще не добавлен): ${wg_pub}"
+    log_ok "Нода '${in_name}' (роль: ${resolved_role}, Mesh IP: ${assigned_ip}) двусторонне зарегистрирована в кластере!"
 }
 
 # Смена роли любого узла в кластере (exit <-> ru_relay) с любого живого сервера

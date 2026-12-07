@@ -78,7 +78,10 @@ from .mesh_db import (
 from .mesh_sync import (
     DEFAULT_API_PORT,
     DEFAULT_MAX_SKEW_SEC,
+    MESH_REGISTER_HTTPS_PATH,
     MeshSyncEngine,
+    reconcile_wireguard_peers,
+    sign_mesh_request,
     verify_mesh_request,
 )
 
@@ -3060,8 +3063,71 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
-        if self._tls_port() == "8445" and path != "/api/v1/client/login":
+        if self._tls_port() == "8445" and path not in ("/api/v1/client/login", MESH_REGISTER_HTTPS_PATH):
             self._send_json(404, {"error": "not_found"})
+            return
+
+        if path == MESH_REGISTER_HTTPS_PATH:
+            if self.server.is_peer_listener:
+                self._send_json(404, {"error": "not_found"})
+                return
+            body = self._read_body(max_bytes=MAX_MESH_SYNC_BODY_BYTES)
+            if body is None:
+                return
+            if not self._verify_peer_hmac("POST", path, body):
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json(400, {"error": "invalid_json"})
+                return
+
+            incoming_delta = data.get("delta") or {}
+            sender_id = str(
+                data.get("sender_node_id") or self.headers.get("X-Mesh-Node-Id") or ""
+            ).strip()
+
+            stats = self.server.db.merge_delta(incoming_delta)
+            if sender_id:
+                self.server.db.mark_node_status(sender_id, "online", last_seen=now_ms())
+
+            wg_conf = (
+                self.server.sync_engine.wg_conf_path
+                if self.server.sync_engine is not None
+                else "/etc/wireguard/wg-mesh0.conf"
+            )
+            reconcile_wireguard_peers(
+                self.server.db,
+                self.server.local_node_id,
+                wg_conf_path=wg_conf,
+            )
+
+            if stats.get("users_applied", 0) > 0 and self.server.sync_engine is not None:
+                try:
+                    self.server.sync_engine.sync_xui()
+                except Exception:
+                    pass
+
+            if self.server.sync_engine is not None:
+                self.server.sync_engine.trigger_sync_async()
+
+            local_delta = self.server.db.export_delta(since_ms=0)
+            resp_payload = {
+                "ok": True,
+                "node_id": self.server.local_node_id,
+                "server_time": now_ms(),
+                "applied": stats,
+                "delta": local_delta,
+            }
+            resp_bytes = json.dumps(resp_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            resp_sig, resp_ts = sign_mesh_request(self.server.mesh_secret, "RESP", path, resp_bytes)
+            self._send_bytes(
+                200,
+                resp_bytes,
+                "application/json; charset=utf-8",
+                {"X-Mesh-Sig": resp_sig, "X-Mesh-Timestamp": resp_ts},
+            )
             return
 
         if path == "/mesh/sync":
@@ -3089,8 +3155,22 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             stats = self.server.db.merge_delta(incoming_delta)
             if sender_id:
                 self.server.db.mark_node_status(sender_id, "online", last_seen=now_ms())
+            if stats.get("nodes_applied", 0) > 0:
+                wg_conf = (
+                    self.server.sync_engine.wg_conf_path
+                    if self.server.sync_engine is not None
+                    else "/etc/wireguard/wg-mesh0.conf"
+                )
+                reconcile_wireguard_peers(
+                    self.server.db,
+                    self.server.local_node_id,
+                    wg_conf_path=wg_conf,
+                )
             if stats.get("users_applied", 0) > 0 and self.server.sync_engine is not None:
-                self.server.sync_engine.sync_xui()
+                try:
+                    self.server.sync_engine.sync_xui()
+                except Exception:
+                    pass
 
             local_delta = self.server.db.export_delta(since_ms=since_ms)
             self._send_json(

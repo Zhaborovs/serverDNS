@@ -123,6 +123,21 @@ server {
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
     }
 
+    location = /api/v1/client/mesh-register {
+        access_log off;
+        client_max_body_size 4m;
+        limit_req zone=combain_login_limit burst=10 nodelay;
+        proxy_pass http://127.0.0.1:${mesh_api_port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Combain-Tls-Port "8445";
+        proxy_read_timeout 20s;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+
     location / {
         return 444;
     }

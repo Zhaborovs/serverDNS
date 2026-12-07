@@ -50,6 +50,7 @@ if __package__ in (None, ""):
         DEFAULT_SYNC_INTERVAL_SEC,
         DEFAULT_XUI_DB_PATH,
         MeshSyncEngine,
+        reconcile_wireguard_peers,
         sync_local_xui_clients,
     )
 else:
@@ -75,6 +76,7 @@ else:
         DEFAULT_SYNC_INTERVAL_SEC,
         DEFAULT_XUI_DB_PATH,
         MeshSyncEngine,
+        reconcile_wireguard_peers,
         sync_local_xui_clients,
     )
 
@@ -454,6 +456,8 @@ def cmd_invite_create(args: argparse.Namespace) -> int:
                     "name": n["name"],
                     "role": n["role"],
                     "public_ip": n["public_ip"],
+                    "base_domain": n.get("base_domain", ""),
+                    "country_code": n.get("country_code", ""),
                     "mesh_ip": n["mesh_ip"],
                     "wg_pubkey": n.get("wg_pubkey", ""),
                     "wg_port": int(n.get("wg_port") or 51829),
@@ -1065,6 +1069,7 @@ def cmd_sync_now(args: argparse.Namespace) -> int:
             api_port=_resolve_port(args, db),
             xui_db_path=_resolve_xui_db(args),
         )
+        reconcile_wireguard_peers(db, local_node_id)
         results = engine.sync_all_peers()
         synced_users = engine.sync_xui()
         if getattr(args, "json", False):

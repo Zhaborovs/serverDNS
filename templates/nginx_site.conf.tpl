@@ -171,6 +171,7 @@ server {
 
     location ^~ /api/v1/client/ {
         access_log off;
+        client_max_body_size 4m;
         limit_req zone=combain_api_limit burst=25 nodelay;
         proxy_pass http://127.0.0.1:22777;
         proxy_http_version 1.1;

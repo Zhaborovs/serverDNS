@@ -9,16 +9,22 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 from pathlib import Path
+import shutil
+import socket
 import sqlite3
+import ssl
+import subprocess
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from .mesh_db import MeshDB, now_ms
+from .mesh_db import MeshDB, compute_synth_sni, now_ms
 
 
 DEFAULT_API_PORT = 22777
@@ -26,7 +32,19 @@ DEFAULT_SYNC_INTERVAL_SEC = 15.0
 DEFAULT_OFFLINE_THRESHOLD_SEC = 45.0
 DEFAULT_MAX_SKEW_SEC = 60
 DEFAULT_XUI_DB_PATH = "/etc/x-ui/x-ui.db"
+DEFAULT_WG_IFACE = "wg-mesh0"
+DEFAULT_WG_CONF_PATH = "/etc/wireguard/wg-mesh0.conf"
+MESH_REGISTER_HTTPS_PATH = "/api/v1/client/mesh-register"
 MESH_CLIENT_EMAIL_PREFIX = "mesh_"
+
+
+def _inbound_client_email(username: str, inbound_index: int, inbound_id: int) -> str:
+    """
+    Build a deterministic per-inbound email for 3x-ui (`client_traffics.email` has a global UNIQUE index
+    across all inbounds in 3x-ui, and Xray stats also require unique emails across inbounds).
+    """
+    base = f"{MESH_CLIENT_EMAIL_PREFIX}{username}"
+    return base if inbound_index == 0 else f"{base}_i{inbound_id}"
 
 
 # ----------------------------------------------------------------------
@@ -126,8 +144,10 @@ def sync_local_xui_clients(
             ).fetchall()
 
             inbound_ids: list[int] = []
-            for inb_id, _proto, raw_settings in inbounds:
-                inbound_ids.append(int(inb_id))
+            expected_ct_rows: list[tuple[int, str, dict[str, Any]]] = []
+            for inb_idx, (inb_id_raw, _proto, raw_settings) in enumerate(inbounds):
+                inb_id = int(inb_id_raw)
+                inbound_ids.append(inb_id)
                 try:
                     settings_obj = json.loads(raw_settings or "{}")
                 except Exception:
@@ -151,19 +171,21 @@ def sync_local_xui_clients(
                         if not default_flow and cl.get("flow"):
                             default_flow = str(cl["flow"])
 
-                # Append all active mesh users
-                for email, user in active_by_email.items():
+                # Append all active mesh users with per-inbound unique emails
+                for u in active_users:
+                    inb_email = _inbound_client_email(str(u["username"]), inb_idx, inb_id)
+                    expected_ct_rows.append((inb_id, inb_email, u))
                     preserved.append(
                         {
-                            "id": user["uuid"],
+                            "id": u["uuid"],
                             "flow": default_flow,
-                            "email": email,
-                            "limitIp": int(user["max_devices"]),
+                            "email": inb_email,
+                            "limitIp": int(u["max_devices"]),
                             "totalGB": 0,
-                            "expiryTime": int(user["expires_at"]),
+                            "expiryTime": int(u["expires_at"]),
                             "enable": True,
                             "tgId": 0,
-                            "subId": user["sub_token"],
+                            "subId": u["sub_token"],
                             "reset": 0,
                         }
                     )
@@ -174,50 +196,53 @@ def sync_local_xui_clients(
                     (json.dumps(settings_obj, separators=(",", ":")), inb_id),
                 )
 
-            # Sync client_traffics table if present
+            # Sync client_traffics table if present (NOTE: 3x-ui enforces global UNIQUE(email) on client_traffics!)
             ct_cols = _get_table_columns(conn, "client_traffics")
             if ct_cols and inbound_ids:
-                # Disable all mesh_ entries first, then enable/insert active ones
+                # Disable all mesh_ entries first, then enable/upsert active per-inbound ones by `email`
                 if "enable" in ct_cols:
                     conn.execute(
                         "UPDATE client_traffics SET enable = 0 WHERE email LIKE ?",
                         (f"{MESH_CLIENT_EMAIL_PREFIX}%",),
                     )
-                for inb_id in inbound_ids:
-                    for email, user in active_by_email.items():
-                        row = conn.execute(
-                            "SELECT id FROM client_traffics WHERE inbound_id = ? AND email = ?",
-                            (inb_id, email),
-                        ).fetchone()
-                        if row:
-                            upd = {"enable": 1, "expiry_time": int(user["expires_at"])}
-                            upd_f = {k: v for k, v in upd.items() if k in ct_cols}
-                            if upd_f:
-                                set_sql = ", ".join(f"{k} = ?" for k in upd_f)
-                                conn.execute(
-                                    f"UPDATE client_traffics SET {set_sql} WHERE id = ?",
-                                    (*upd_f.values(), row[0]),
-                                )
-                        else:
-                            ins = {
-                                "inbound_id": inb_id,
-                                "enable": 1,
-                                "email": email,
-                                "up": 0,
-                                "down": 0,
-                                "expiry_time": int(user["expires_at"]),
-                                "total": 0,
-                                "reset": 0,
-                                "last_online": 0,
-                                "all_time": 0,
-                            }
-                            ins_f = {k: v for k, v in ins.items() if k in ct_cols}
-                            cols_sql = ", ".join(ins_f.keys())
-                            qs_sql = ", ".join("?" for _ in ins_f)
+                for inb_id, inb_email, user in expected_ct_rows:
+                    row = conn.execute(
+                        "SELECT id FROM client_traffics WHERE email = ?",
+                        (inb_email,),
+                    ).fetchone()
+                    if row:
+                        upd = {
+                            "inbound_id": inb_id,
+                            "enable": 1,
+                            "expiry_time": int(user["expires_at"]),
+                        }
+                        upd_f = {k: v for k, v in upd.items() if k in ct_cols}
+                        if upd_f:
+                            set_sql = ", ".join(f"{k} = ?" for k in upd_f)
                             conn.execute(
-                                f"INSERT INTO client_traffics ({cols_sql}) VALUES ({qs_sql})",
-                                tuple(ins_f.values()),
+                                f"UPDATE client_traffics SET {set_sql} WHERE id = ?",
+                                (*upd_f.values(), row[0]),
                             )
+                    else:
+                        ins = {
+                            "inbound_id": inb_id,
+                            "enable": 1,
+                            "email": inb_email,
+                            "up": 0,
+                            "down": 0,
+                            "expiry_time": int(user["expires_at"]),
+                            "total": 0,
+                            "reset": 0,
+                            "last_online": 0,
+                            "all_time": 0,
+                        }
+                        ins_f = {k: v for k, v in ins.items() if k in ct_cols}
+                        cols_sql = ", ".join(ins_f.keys())
+                        qs_sql = ", ".join("?" for _ in ins_f)
+                        conn.execute(
+                            f"INSERT INTO client_traffics ({cols_sql}) VALUES ({qs_sql})",
+                            tuple(ins_f.values()),
+                        )
 
             # Sync 3x-ui v3.x relational `clients` + `client_inbounds` tables if present
             cl_cols = _get_table_columns(conn, "clients")
@@ -305,6 +330,113 @@ def sync_local_xui_clients(
     return len(active_users)
 
 
+def _is_valid_mesh_ipv4(raw_ip: str) -> str:
+    s = (raw_ip or "").strip().split("/")[0].strip()
+    if not s or "://" in s or ":" in s:
+        return ""
+    try:
+        ip_obj = ipaddress.ip_address(s)
+        return ip_obj.compressed if ip_obj.version == 4 and not ip_obj.is_loopback else ""
+    except ValueError:
+        return ""
+
+
+def reconcile_wireguard_peers(
+    db: MeshDB,
+    local_node_id: str,
+    *,
+    wg_iface: str = DEFAULT_WG_IFACE,
+    wg_conf_path: str | Path | None = DEFAULT_WG_CONF_PATH,
+    run_wg_cmd: bool = True,
+) -> int:
+    """
+    Idempotently register all non-deleted remote cluster nodes' WireGuard public keys
+    in `/etc/wireguard/wg-mesh0.conf` and live kernel `wg set wg-mesh0`.
+    Eliminates manual `wg_pubkey` copy-paste on existing nodes when a new server joins via invite.
+    """
+    if not wg_conf_path:
+        return 0
+    conf_file = Path(wg_conf_path)
+    if not conf_file.is_file():
+        return 0
+
+    try:
+        conf_text = conf_file.read_text(encoding="utf-8")
+    except Exception:
+        return 0
+
+    peers = [
+        n
+        for n in db.list_nodes(include_deleted=False)
+        if n["node_id"] != local_node_id
+    ]
+    added_or_synced = 0
+    appended_blocks: list[str] = []
+    wg_bin = shutil.which("wg") if run_wg_cmd else None
+    iface_live = bool(wg_bin and Path(f"/sys/class/net/{wg_iface}").exists())
+
+    for p in peers:
+        wg_pub = str(p.get("wg_pubkey") or "").strip()
+        mesh_ip = _is_valid_mesh_ipv4(str(p.get("mesh_ip") or ""))
+        if not wg_pub or any(ch.isspace() for ch in wg_pub) or not mesh_ip:
+            continue
+
+        pub_ip = str(p.get("public_ip") or "").strip()
+        if pub_ip in ("127.0.0.1", "::1", "0.0.0.0"):
+            pub_ip = ""
+        wg_port = int(p.get("wg_port") or 51829)
+        endpoint = f"{pub_ip}:{wg_port}" if pub_ip and ":" not in pub_ip else (f"[{pub_ip}]:{wg_port}" if pub_ip else "")
+
+        if wg_pub not in conf_text:
+            lines = [
+                "",
+                "[Peer]",
+                f"PublicKey = {wg_pub}",
+            ]
+            if endpoint:
+                lines.append(f"Endpoint = {endpoint}")
+            lines.append(f"AllowedIPs = {mesh_ip}/32")
+            lines.append("PersistentKeepalive = 25")
+            block = "\n".join(lines)
+            appended_blocks.append(block)
+            conf_text += "\n" + block
+
+        if iface_live and wg_bin:
+            cmd = [
+                wg_bin,
+                "set",
+                wg_iface,
+                "peer",
+                wg_pub,
+                "allowed-ips",
+                f"{mesh_ip}/32",
+                "persistent-keepalive",
+                "25",
+            ]
+            if endpoint:
+                cmd.extend(["endpoint", endpoint])
+            try:
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+        added_or_synced += 1
+
+    if appended_blocks:
+        try:
+            conf_file.write_text(conf_text.rstrip() + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    return added_or_synced
+
+
 # ----------------------------------------------------------------------
 # P2P Gossip & Healthcheck Engine
 # ----------------------------------------------------------------------
@@ -331,6 +463,7 @@ class MeshSyncEngine:
         offline_threshold_sec: float = DEFAULT_OFFLINE_THRESHOLD_SEC,
         request_timeout_sec: float = 5.0,
         xui_db_path: str | Path | None = DEFAULT_XUI_DB_PATH,
+        wg_conf_path: str | Path | None = DEFAULT_WG_CONF_PATH,
         xui_sync_callback: Callable[[list[dict[str, Any]]], None] | None = None,
         peer_url_resolver: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
@@ -342,6 +475,7 @@ class MeshSyncEngine:
         self.offline_threshold_sec = float(offline_threshold_sec)
         self.request_timeout_sec = float(request_timeout_sec)
         self.xui_db_path = xui_db_path
+        self.wg_conf_path = wg_conf_path
         self.xui_sync_callback = xui_sync_callback
         self.peer_url_resolver = peer_url_resolver
 
@@ -444,12 +578,142 @@ class MeshSyncEngine:
             self.db.mark_node_status(peer_id, "online", last_seen=now_ms())
             if resp.get("server_time"):
                 self._peer_since_ms[peer_id] = int(resp["server_time"])
+            if stats.get("nodes_applied", 0) > 0:
+                reconcile_wireguard_peers(self.db, self.local_node_id, wg_conf_path=self.wg_conf_path)
             if stats.get("users_applied", 0) > 0:
-                self.sync_xui()
+                self._safe_sync_xui()
             return stats
         except Exception:
+            # Fallback: if wg-mesh0 handshake isn't up yet (e.g. fresh invite join where old node
+            # does not have our WG pubkey yet), register bi-directionally over HTTPS :443 using MESH_SECRET HMAC!
+            https_stats = self._bootstrap_register_over_https(peer, local_delta)
+            if https_stats is not None:
+                return https_stats
             self._handle_peer_unreachable(peer)
             return None
+
+    def _bootstrap_register_over_https(
+        self,
+        peer: dict[str, Any],
+        local_delta: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """
+        Send HMAC-SHA256 authenticated `POST /api/v1/client/mesh-register` over external HTTPS :443
+        (via `base_domain` or bare-IP `SynthSni`) so the remote peer automatically registers our
+        `wg_pubkey` into its `wg-mesh0` and returns its full cluster delta.
+        """
+        if self.peer_url_resolver is not None or not self.mesh_secret:
+            return None
+
+        peer_id = str(peer.get("node_id") or "")
+        base_dom = str(peer.get("base_domain") or "").strip().lower()
+        pub_ip = str(peer.get("public_ip") or "").strip()
+
+        targets: list[tuple[str, int, str]] = []
+        if base_dom and "." in base_dom and "://" not in base_dom:
+            targets.append((base_dom, 443, base_dom))
+        if pub_ip and pub_ip not in ("127.0.0.1", "::1", "0.0.0.0"):
+            try:
+                ip_obj = ipaddress.ip_address(pub_ip)
+                if not ip_obj.is_loopback and not ip_obj.is_private:
+                    targets.append((ip_obj.compressed, 443, compute_synth_sni(ip_obj.compressed)))
+            except ValueError:
+                pass
+
+        if not targets:
+            return None
+
+        req_payload = {
+            "sender_node_id": self.local_node_id,
+            "since_ms": 0,
+            "delta": local_delta,
+        }
+        body = json.dumps(req_payload, separators=(",", ":")).encode("utf-8")
+        sig, ts_str = sign_mesh_request(self.mesh_secret, "POST", MESH_REGISTER_HTTPS_PATH, body)
+        headers = {
+            "Host": "",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "X-Mesh-Sig": sig,
+            "X-Mesh-Timestamp": ts_str,
+            "X-Mesh-Node-Id": self.local_node_id,
+            "Connection": "close",
+        }
+
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+        for connect_host, port, sni_host in targets:
+            sock: socket.socket | None = None
+            tls_sock: ssl.SSLSocket | None = None
+            try:
+                raw_sock = socket.create_connection((connect_host, port), timeout=self.request_timeout_sec)
+                sock = raw_sock
+                tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=sni_host)
+                sock = None  # owned by tls_sock now
+
+                req_headers = dict(headers)
+                req_headers["Host"] = sni_host
+
+                conn = http.client.HTTPConnection(sni_host, port, timeout=self.request_timeout_sec)
+                conn.sock = tls_sock
+                conn.request("POST", MESH_REGISTER_HTTPS_PATH, body=body, headers=req_headers)
+                http_resp = conn.getresponse()
+                resp_bytes = http_resp.read(4 * 1024 * 1024)
+                status_code = http_resp.status
+                resp_sig = http_resp.getheader("X-Mesh-Sig")
+                resp_ts = http_resp.getheader("X-Mesh-Timestamp")
+                conn.close()
+                tls_sock = None
+
+                if status_code != 200:
+                    continue
+
+                # Mandatory cryptographic verification that the responder possesses MESH_SECRET!
+                if not verify_mesh_request(
+                    self.mesh_secret,
+                    "RESP",
+                    MESH_REGISTER_HTTPS_PATH,
+                    resp_bytes,
+                    resp_sig,
+                    resp_ts,
+                ):
+                    continue
+
+                resp_obj = json.loads(resp_bytes.decode("utf-8") or "{}")
+                remote_delta = resp_obj.get("delta") or {}
+                stats = self.db.merge_delta(remote_delta)
+                if peer_id:
+                    self.db.mark_node_status(peer_id, "online", last_seen=now_ms())
+                if resp_obj.get("server_time") and peer_id:
+                    self._peer_since_ms[peer_id] = int(resp_obj["server_time"])
+
+                reconcile_wireguard_peers(self.db, self.local_node_id, wg_conf_path=self.wg_conf_path)
+                if stats.get("users_applied", 0) > 0:
+                    self._safe_sync_xui()
+                return stats
+            except Exception:
+                pass
+            finally:
+                if tls_sock is not None:
+                    try:
+                        tls_sock.close()
+                    except Exception:
+                        pass
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+        return None
+
+    def _safe_sync_xui(self) -> int:
+        try:
+            return self.sync_xui()
+        except Exception:
+            return 0
 
     def sync_all_peers(self) -> dict[str, bool]:
         """Run one gossip + healthcheck pass against every known peer."""
@@ -512,10 +776,19 @@ class MeshSyncEngine:
 
     def trigger_sync_async(self) -> None:
         """Wake the background loop immediately (or run a one-shot push thread if daemon not started)."""
+        if self._stop_event.is_set():
+            return
         if self._thread is not None and self._thread.is_alive():
             self._wakeup_event.set()
         else:
-            t = threading.Thread(target=self.sync_all_peers, daemon=True)
+            def _safe_one_shot() -> None:
+                try:
+                    if not self._stop_event.is_set():
+                        self.sync_all_peers()
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_safe_one_shot, daemon=True)
             t.start()
 
     def _run_loop(self) -> None:
