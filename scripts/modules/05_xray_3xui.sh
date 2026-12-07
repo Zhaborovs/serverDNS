@@ -218,6 +218,36 @@ mod_xray_apply_inbounds() {
         --ya-ws-port "${XRAY_YA_WS_PORT:-20447}" \
         --ya-ws-path "${WS_YA_PATH}"
 
+    # Синхронизируем серверные правила Байпаса (127.0.0.1:14445) и блокировки телеметрии в x-ui.db до запуска контейнера
+    local mesh_db_file="${STATE_DIR}/mesh.db"
+    [[ -f "$mesh_db_file" ]] || mesh_db_file="${STATE_DIR}/mesh/mesh.db"
+    if [[ -f "$mesh_db_file" && -f /etc/x-ui/x-ui.db ]]; then
+        python3 - "${PROJECT_ROOT}" "${STATE_DIR}" "$mesh_db_file" <<'PYEOF' 2>/dev/null || true
+import sys
+from pathlib import Path
+proj_root, state_dir, db_file = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(proj_root))
+from scripts.mesh.mesh_db import MeshDB
+from scripts.py_helpers.warp_manager import get_local_wg_state
+from scripts.py_helpers.xui_db_manager import sync_xray_bypass_routing
+with MeshDB(db_file) as db:
+    db.ensure_default_dns_rules(state_dir=state_dir)
+    nid = db.get_meta("local_node_id", "")
+    node = db.get_node(nid) if nid else None
+    role = str((node or {}).get("role") or "exit")
+    wg_st = get_local_wg_state(state_dir, role=role)
+    wg_act = wg_st["mode"] != "off" and wg_st["status"] in ("active", "failover_peer")
+    comp = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_act)
+    sync_xray_bypass_routing(
+        Path("/etc/x-ui/x-ui.db"),
+        wg_domains=comp["wg_domains"],
+        wg_exception_domains=comp.get("wg_exception_domains", []),
+        active_geo_domains=comp["all_rewritten_domains"],
+        apply_live=False,
+    )
+PYEOF
+    fi
+
     if declare -f _render_docker_compose >/dev/null 2>&1; then
         _render_docker_compose
         docker compose --env-file "$STATE_FILE" -f "${STATE_DIR}/docker-compose.yml" up -d --force-recreate 3x-ui >/dev/null

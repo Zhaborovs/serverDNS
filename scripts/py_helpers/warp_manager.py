@@ -31,11 +31,13 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -49,6 +51,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.mesh.mesh_db import (
+    VALID_FAILOVER_POLICIES,
+    VALID_OPERA_REGIONS,
+    VALID_WG_MODES,
+    VALID_WG_STATUSES,
+    recommend_opera_region,
+)
 from scripts.py_helpers.agh_config_manager import (
     build_user_rules,
     load_yaml_safe,
@@ -56,6 +65,7 @@ from scripts.py_helpers.agh_config_manager import (
     push_rules_live_http,
     save_yaml_with_backup,
 )
+from scripts.py_helpers.xui_db_manager import sync_xray_bypass_routing
 
 WARP_NETNS_NAME = "combain-warp"
 WARP_IFACE_NAME = "wg-warp"
@@ -67,6 +77,28 @@ VETH_PREFIX = "30"
 SNIPROXY_WARP_PORT = 14443
 SNIPROXY_WARP_LISTEN = f"{VETH_NS_IP}:{SNIPROXY_WARP_PORT}"
 SAFE_WG_MTU = 1280
+
+OPERA_PROXY_VERSION = "v1.32.0"
+OPERA_PROXY_BIN_PATH = Path("/usr/local/libexec/combain/opera-proxy")
+OPERA_PROXY_LISTEN_HOST = "127.0.0.1"
+OPERA_PROXY_LISTEN_PORT = 14080
+OPERA_PROXY_LISTEN = f"{OPERA_PROXY_LISTEN_HOST}:{OPERA_PROXY_LISTEN_PORT}"
+OPERA_PROXY_ASSETS: dict[str, tuple[str, str]] = {
+    "amd64": (
+        f"https://github.com/Alexey71/opera-proxy/releases/download/{OPERA_PROXY_VERSION}/opera-proxy.linux-amd64",
+        "90968944100293a70b4eae946b35a575b2a39b5fce24e80db69eb74d23e92bee",
+    ),
+    "arm64": (
+        f"https://github.com/Alexey71/opera-proxy/releases/download/{OPERA_PROXY_VERSION}/opera-proxy.linux-arm64",
+        "9983317ab55a0c93cb1c2e910d28f8c0f659d03a2b520c300dc09a1e110d3ec7",
+    ),
+}
+
+SNI_BRIDGE_LISTEN_HOST = "127.0.0.1"
+SNI_BRIDGE_LISTEN_PORT = 14444
+SNI_BRIDGE_LISTEN = f"{SNI_BRIDGE_LISTEN_HOST}:{SNI_BRIDGE_LISTEN_PORT}"
+XRAY_BYPASS_SOCKS_HOST = "127.0.0.1"
+XRAY_BYPASS_SOCKS_PORT = 14445
 
 CF_WARP_API_BASE = "https://api.cloudflareclient.com/v0a2158"
 CF_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
@@ -609,19 +641,93 @@ def _is_linux_root_runtime() -> bool:
     return sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def get_local_wg_state(state_dir: Path, *, role: str = "exit") -> dict[str, Any]:
-    """Read local WG/WARP runtime state matching frozen `wg_local` JSON contract."""
-    warp_dir = state_dir / "warp"
-    state_path = warp_dir / "wg_runtime_state.json"
-    profile_path = warp_dir / "wg_tunnel.json"
-    custom_conf_path = warp_dir / "custom_wg.conf"
-
-    saved: dict[str, Any] = {}
+def _load_saved_wg_json(state_dir: Path) -> dict[str, Any]:
+    state_path = state_dir / "warp" / "wg_runtime_state.json"
     if state_path.is_file():
         try:
-            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except Exception:
-            saved = {}
+            pass
+    return {}
+
+
+def parse_custom_proxy_url(raw_url: str, *, own_ips: set[str] | None = None) -> dict[str, Any]:
+    """
+    Validate and normalize a user-supplied `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port` URL.
+    Strictly blocks loopback, RFC1918, `10.99.0.0/24` mesh, CGNAT, link-local, and own `SERVER_IP` loops!
+    """
+    raw = (raw_url or "").strip()
+    if not raw or len(raw) > 1024 or any(c.isspace() for c in raw):
+        raise ValueError("Укажите корректный URL прокси: socks5://[user:pass@]ip:port или http://[user:pass@]ip:port")
+    if "://" not in raw:
+        raise ValueError("Укажите протокол в начале адреса: socks5://... или http://...")
+
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme in ("socks5", "socks5h"):
+        upstream_type = "socks5"
+        canon_scheme = "socks5"
+    elif scheme in ("http", "https"):
+        upstream_type = "http_connect"
+        canon_scheme = "http"
+    else:
+        raise ValueError(f"Неподдерживаемый протокол прокси {scheme!r} (допустимы socks5:// или http://).")
+
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("URL прокси не должен содержать HTTP-путь или параметры после порта.")
+
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Некорректный порт в URL прокси.") from exc
+    if not host or not port or not (1 <= port <= 65535):
+        raise ValueError("Укажите хост и порт прокси (например, socks5://198.51.100.5:1080).")
+
+    host_ep_in = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
+    validated_ep = _validate_public_endpoint(host_ep_in, own_ips=own_ips)
+    val_split = urllib.parse.urlsplit(f"//{validated_ep}")
+    clean_host = (val_split.hostname or host).strip()
+    clean_port = int(val_split.port or port)
+    host_fmt = f"[{clean_host}]" if ":" in clean_host else clean_host
+
+    username = urllib.parse.unquote(parsed.username) if parsed.username is not None else ""
+    password = urllib.parse.unquote(parsed.password) if parsed.password is not None else ""
+    if any(ch in username or ch in password for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Логин/пароль прокси содержат недопустимые управляющие символы.")
+
+    if username or password:
+        masked_url = f"{canon_scheme}://***@{host_fmt}:{clean_port}"
+    else:
+        masked_url = f"{canon_scheme}://{host_fmt}:{clean_port}"
+
+    return {
+        "scheme": canon_scheme,
+        "upstream_type": upstream_type,
+        "host": clean_host,
+        "port": clean_port,
+        "endpoint": f"{host_fmt}:{clean_port}",
+        "username": username,
+        "password": password,
+        "masked_url": masked_url,
+    }
+
+
+def get_local_wg_state(
+    state_dir: Path,
+    *,
+    role: str = "exit",
+    node_country: str = "",
+) -> dict[str, Any]:
+    """Read local multi-engine Bypass runtime state matching frozen `wg_local` JSON contract (`#80`)."""
+    warp_dir = state_dir / "warp"
+    profile_path = warp_dir / "wg_tunnel.json"
+    custom_conf_path = warp_dir / "custom_wg.conf"
+    custom_proxy_path = warp_dir / "custom_proxy.json"
+
+    saved = _load_saved_wg_json(state_dir)
 
     profile: dict[str, Any] = {}
     if profile_path.is_file():
@@ -630,14 +736,50 @@ def get_local_wg_state(state_dir: Path, *, role: str = "exit") -> dict[str, Any]
         except Exception:
             profile = {}
 
+    proxy_cfg: dict[str, Any] = {}
+    if custom_proxy_path.is_file():
+        try:
+            proxy_cfg = json.loads(custom_proxy_path.read_text(encoding="utf-8"))
+        except Exception:
+            proxy_cfg = {}
+
+    cc = (node_country or "").strip().upper()
+    if not cc:
+        env_file = state_dir / "state.env"
+        if env_file.is_file():
+            cc = (_parse_simple_env(env_file).get("SERVER_COUNTRY") or "").strip().upper()
+    rec_region = recommend_opera_region(cc)
+
+    saved_region = str(saved.get("opera_region") or "").strip().upper()
+    opera_region = saved_region if saved_region in VALID_OPERA_REGIONS else rec_region
+
+    saved_policy = str(saved.get("failover_policy") or "").strip().lower()
+    failover_policy = (
+        saved_policy
+        if saved_policy in VALID_FAILOVER_POLICIES
+        else "cluster_then_direct"
+    )
+
     mode = str(saved.get("mode") or "off")
-    if mode not in ("off", "warp_auto", "custom_wg", "mesh_peer"):
+    if mode not in VALID_WG_MODES:
         mode = "off"
     status = str(saved.get("status") or "off")
-    if status not in ("off", "active", "degraded", "error"):
+    if status not in VALID_WG_STATUSES:
         status = "off"
     if mode == "off":
         status = "off"
+
+    masked_proxy_url = str(proxy_cfg.get("masked_url") or saved.get("masked_proxy_url") or "")
+    failover_peer_name = str(saved.get("failover_peer_name") or "") if status == "failover_peer" else ""
+
+    endpoint = str(saved.get("endpoint") or "")
+    if not endpoint:
+        if mode == "opera_auto":
+            endpoint = OPERA_PROXY_LISTEN
+        elif mode == "custom_proxy":
+            endpoint = str(proxy_cfg.get("endpoint") or "")
+        elif mode in ("warp_auto", "custom_wg"):
+            endpoint = str(profile.get("endpoint") or "")
 
     return {
         "supported": role != "ru_relay",
@@ -646,18 +788,29 @@ def get_local_wg_state(state_dir: Path, *, role: str = "exit") -> dict[str, Any]
         "status": status,
         "exit_ip": str(saved.get("exit_ip") or ""),
         "exit_country": str(saved.get("exit_country") or ""),
+        "opera_region": opera_region,
+        "recommended_opera_region": rec_region,
         "warp_plus": bool(profile.get("warp_plus") or saved.get("warp_plus")) if mode == "warp_auto" else False,
-        "endpoint": str(saved.get("endpoint") or profile.get("endpoint") or ""),
+        "endpoint": endpoint,
         "peer_node_id": str(saved.get("peer_node_id") or ""),
         "peer_name": str(saved.get("peer_name") or ""),
-        "last_error": str(saved.get("last_error") or ""),
+        "masked_proxy_url": masked_proxy_url,
+        "has_custom_proxy": bool(custom_proxy_path.is_file() and proxy_cfg.get("host")),
         "has_custom_conf": custom_conf_path.is_file() or profile.get("provider") == "custom_wg",
+        "failover_policy": failover_policy,
+        "failover_peer_name": failover_peer_name,
+        "last_error": str(saved.get("last_error") or ""),
     }
 
 
 def _save_local_wg_state(state_dir: Path, state_obj: dict[str, Any]) -> None:
     warp_dir = state_dir / "warp"
-    _write_secret_file(warp_dir / "wg_runtime_state.json", json.dumps(state_obj, indent=2, ensure_ascii=False) + "\n")
+    prev = _load_saved_wg_json(state_dir)
+    merged = dict(prev)
+    merged.update(state_obj)
+    if merged.get("failover_policy") not in VALID_FAILOVER_POLICIES:
+        merged["failover_policy"] = "cluster_then_direct"
+    _write_secret_file(warp_dir / "wg_runtime_state.json", json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
 
 
 def _probe_netns_trace_linux(timeout_sec: float = 6.0) -> tuple[bool, dict[str, str], str]:
@@ -823,17 +976,396 @@ def _tear_down_netns_linux(state_dir: Path) -> None:
         subprocess.run(["bash", str(helper_script), "down"], capture_output=True, timeout=10, check=False)
 
 
+def _detect_opera_arch_key() -> str:
+    mach = (platform.machine() or "").strip().lower()
+    if mach in ("x86_64", "amd64"):
+        return "amd64"
+    if mach in ("aarch64", "arm64"):
+        return "arm64"
+    raise RuntimeError(f"Архитектура процессора {mach!r} не поддерживается бинарником opera-proxy (ожидается amd64 или arm64).")
+
+
+def _ensure_opera_proxy_binary_linux() -> Path:
+    """Download `Alexey71/opera-proxy` `v1.32.0` once and verify pinned SHA-256 before `chmod 0755`."""
+    arch_key = _detect_opera_arch_key()
+    url, expected_sha = OPERA_PROXY_ASSETS[arch_key]
+    dst = OPERA_PROXY_BIN_PATH
+    if dst.is_file():
+        try:
+            cur_sha = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+            if cur_sha == expected_sha:
+                os.chmod(dst, 0o755)
+                return dst
+        except Exception:
+            pass
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".download_tmp")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Server-Combain/2.3"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25.0) as resp:
+            payload = resp.read()
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось скачать бинарник opera-proxy ({arch_key}): {exc}") from exc
+
+    got_sha = hashlib.sha256(payload).hexdigest().lower()
+    if got_sha != expected_sha:
+        raise RuntimeError(
+            f"Ошибка проверки контрольной суммы SHA-256 opera-proxy ({arch_key}): ожидалась {expected_sha[:16]}…, получена {got_sha[:16]}…"
+        )
+    tmp.write_bytes(payload)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
+    return dst
+
+
+def _bring_up_opera_proxy_linux(_state_dir: Path, region: str) -> None:
+    """Install/update `combain-opera-proxy.service` (`DynamicUser=yes`, `/run/combain-opera`) and wait for `127.0.0.1:14080`."""
+    clean_reg = region if region in VALID_OPERA_REGIONS else "EU"
+    bin_path = _ensure_opera_proxy_binary_linux()
+    unit_path = Path("/etc/systemd/system/combain-opera-proxy.service")
+    exec_cmd = (
+        f"{bin_path} "
+        f"-country {clean_reg} "
+        f"-bind-address {OPERA_PROXY_LISTEN} "
+        "-server-selection fastest "
+        "-server-selection-timeout 12s "
+        "-server-selection-dl-limit 32768 "
+        "-timeout 10s "
+        "-init-retries 3 "
+        "-init-retry-interval 2s "
+        "-bootstrap-dns https://1.1.1.1/dns-query,https://8.8.8.8/dns-query "
+        "-refresh 4h "
+        "-refresh-retry 5s "
+        "-verbosity 30"
+    )
+    unit_path.write_text(
+        "[Unit]\n"
+        f"Description=Server-Combain Opera Regional Bypass Proxy ({clean_reg})\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "DynamicUser=yes\n"
+        "NoNewPrivileges=yes\n"
+        "PrivateTmp=yes\n"
+        "RuntimeDirectory=combain-opera\n"
+        "WorkingDirectory=/run/combain-opera\n"
+        f"ExecStart={exec_cmd}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        "LimitNOFILE=131072\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10, check=False)
+    subprocess.run(["systemctl", "enable", "combain-opera-proxy.service"], capture_output=True, timeout=10, check=False)
+    subprocess.run(["systemctl", "restart", "combain-opera-proxy.service"], capture_output=True, timeout=15, check=True)
+
+    # Wait up to 9s for opera-proxy to finish fastest-node selection (<1s with dl-limit 32768) and bind 127.0.0.1:14080
+    deadline = time.monotonic() + 9.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT), timeout=0.4):
+                return
+        except OSError:
+            time.sleep(0.25)
+
+
+def _tear_down_opera_proxy_linux(_state_dir: Path | None = None) -> None:
+    subprocess.run(["systemctl", "disable", "--now", "combain-opera-proxy.service"], capture_output=True, timeout=10, check=False)
+
+
+def _probe_proxy_trace_runtime(
+    upstream_type: str,
+    host: str,
+    port: int,
+    username: str = "",
+    password: str = "",
+    timeout_sec: float = 7.0,
+) -> tuple[bool, dict[str, str], str]:
+    """Probe Cloudflare `/cdn-cgi/trace` through an `http_connect` or `socks5` proxy (`sni_proxy_bridge.probe_proxy_trace`)."""
+    try:
+        from scripts.py_helpers.sni_proxy_bridge import probe_proxy_trace  # type: ignore
+
+        return probe_proxy_trace(
+            upstream_type=upstream_type,
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            timeout_sec=timeout_sec,
+        )
+    except ImportError:
+        pass
+
+    # Built-in stdlib fallback in case `sni_proxy_bridge` is unavailable
+    target_host = "one.one.one.one"
+    target_port = 443
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec) as raw_sock:
+            raw_sock.settimeout(timeout_sec)
+            if upstream_type == "socks5":
+                methods = b"\x05\x02\x00\x02" if (username or password) else b"\x05\x01\x00"
+                raw_sock.sendall(methods)
+                m_resp = raw_sock.recv(2)
+                if len(m_resp) < 2 or m_resp[0] != 0x05 or m_resp[1] == 0xFF:
+                    return False, {}, "SOCKS5 прокси отклонил метод авторизации."
+                if m_resp[1] == 0x02:
+                    u_b = username.encode("utf-8")[:255]
+                    p_b = password.encode("utf-8")[:255]
+                    raw_sock.sendall(bytes([0x01, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+                    a_resp = raw_sock.recv(2)
+                    if len(a_resp) < 2 or a_resp[1] != 0x00:
+                        return False, {}, "Неверный логин или пароль SOCKS5 прокси."
+                h_b = target_host.encode("ascii")
+                raw_sock.sendall(b"\x05\x01\x00\x03" + bytes([len(h_b)]) + h_b + target_port.to_bytes(2, "big"))
+                c_hdr = raw_sock.recv(4)
+                if len(c_hdr) < 4 or c_hdr[1] != 0x00:
+                    return False, {}, "SOCKS5 прокси не смог соединиться с целевым узлом."
+                atyp = c_hdr[3]
+                if atyp == 0x01:
+                    raw_sock.recv(6)
+                elif atyp == 0x04:
+                    raw_sock.recv(18)
+                elif atyp == 0x03:
+                    dlen = raw_sock.recv(1)[0]
+                    raw_sock.recv(dlen + 2)
+            else:
+                auth_hdr = ""
+                if username or password:
+                    b64 = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+                    auth_hdr = f"Proxy-Authorization: Basic {b64}\r\n"
+                req_txt = (
+                    f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                    f"Host: {target_host}:{target_port}\r\n"
+                    f"{auth_hdr}\r\n"
+                )
+                raw_sock.sendall(req_txt.encode("utf-8"))
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                    chunk = raw_sock.recv(1024)
+                    if not chunk:
+                        break
+                    buf += chunk
+                status_line = buf.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+                if " 200" not in status_line:
+                    return False, {}, f"HTTP прокси вернул ошибку: {status_line or 'пустой ответ'}"
+
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(raw_sock, server_hostname=target_host) as tls_sock:
+                tls_sock.settimeout(timeout_sec)
+                tls_sock.sendall(
+                    (
+                        f"GET /cdn-cgi/trace HTTP/1.1\r\n"
+                        f"Host: {target_host}\r\n"
+                        "User-Agent: curl/8.5\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                chunks: list[bytes] = []
+                while True:
+                    b = tls_sock.recv(4096)
+                    if not b:
+                        break
+                    chunks.append(b)
+                resp = b"".join(chunks).decode("utf-8", "ignore")
+                body = resp.split("\r\n\r\n", 1)[-1] if "\r\n\r\n" in resp else resp
+                parsed = parse_cf_trace_text(body)
+                if not parsed.get("ip"):
+                    return False, parsed, "Не удалось определить выходной IP прокси."
+                return True, parsed, ""
+    except Exception as exc:
+        return False, {}, f"Прокси {host}:{port} не ответил ({exc})."
+
+
+def enable_opera_tunnel(
+    state_dir: Path,
+    *,
+    region: str = "",
+    role: str = "exit",
+    node_country: str = "",
+    opera_applier: Callable[[Path, str], None] | None = None,
+    proxy_prober: Callable[..., tuple[bool, dict[str, str], str]] | None = None,
+    netns_teardown: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Enable 1-click Opera Regional Proxy (`AM` | `EU` | `AS`) on `127.0.0.1:14080` and verify exit IP."""
+    cur = get_local_wg_state(state_dir, role=role, node_country=node_country)
+    clean_reg = (region or "").strip().upper() or cur["recommended_opera_region"]
+    if clean_reg not in VALID_OPERA_REGIONS:
+        raise ValueError(f"Недопустимый регион Opera {region!r} (ожидается AM, EU или AS).")
+
+    teardown_ns = netns_teardown or (_tear_down_netns_linux if _is_linux_root_runtime() else None)
+    if teardown_ns is not None:
+        try:
+            teardown_ns(state_dir)
+        except Exception:
+            pass
+
+    applier = opera_applier or (_bring_up_opera_proxy_linux if _is_linux_root_runtime() else None)
+    prober = proxy_prober or (_probe_proxy_trace_runtime if _is_linux_root_runtime() else None)
+
+    ok = True
+    trace_info: dict[str, str] = {"ip": "", "loc": ""}
+    last_err = ""
+    if applier is not None:
+        try:
+            applier(state_dir, clean_reg)
+        except Exception as exc:
+            ok = False
+            last_err = str(exc)
+
+    if ok and prober is not None:
+        ok, trace_info, last_err = prober("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
+
+    default_cc_map = {"AM": "US", "EU": "NL", "AS": "SG"}
+    exit_cc = (trace_info.get("loc") or "").upper()[:2]
+    if ok and not exit_cc and prober is None:
+        exit_cc = default_cc_map.get(clean_reg, "")
+
+    state_obj = {
+        "mode": "opera_auto",
+        "status": "active" if ok else "degraded",
+        "opera_region": clean_reg,
+        "exit_ip": trace_info.get("ip", ""),
+        "exit_country": exit_cc,
+        "warp_plus": False,
+        "endpoint": OPERA_PROXY_LISTEN,
+        "peer_node_id": "",
+        "peer_name": "",
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
+        "last_error": "" if ok else (last_err or "Opera Proxy не ответил на контрольный запрос (включён авто-резерв)."),
+        "updated_at": int(time.time() * 1000),
+    }
+    _save_local_wg_state(state_dir, state_obj)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
+
+
+def enable_custom_proxy_tunnel(
+    state_dir: Path,
+    raw_proxy_url: str,
+    *,
+    role: str = "exit",
+    node_country: str = "",
+    own_ips: set[str] | None = None,
+    proxy_prober: Callable[..., tuple[bool, dict[str, str], str]] | None = None,
+    netns_teardown: Callable[[Path], None] | None = None,
+    opera_teardown: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Validate, persist (`0600`), and activate a custom `SOCKS5` or `HTTP CONNECT` upstream proxy."""
+    warp_dir = state_dir / "warp"
+    custom_proxy_path = warp_dir / "custom_proxy.json"
+
+    if (raw_proxy_url or "").strip():
+        proxy_cfg = parse_custom_proxy_url(raw_proxy_url, own_ips=own_ips)
+        _write_secret_file(custom_proxy_path, json.dumps(proxy_cfg, indent=2, ensure_ascii=False) + "\n")
+    elif custom_proxy_path.is_file():
+        proxy_cfg = json.loads(custom_proxy_path.read_text(encoding="utf-8"))
+        if not isinstance(proxy_cfg, dict) or not proxy_cfg.get("host") or not proxy_cfg.get("port"):
+            raise ValueError("Сохранённый профиль прокси повреждён — введите URL прокси заново.")
+    else:
+        raise ValueError("Введите URL прокси: socks5://[user:pass@]ip:port или http://[user:pass@]ip:port")
+
+    teardown_ns = netns_teardown or (_tear_down_netns_linux if _is_linux_root_runtime() else None)
+    if teardown_ns is not None:
+        try:
+            teardown_ns(state_dir)
+        except Exception:
+            pass
+    teardown_op = opera_teardown or (_tear_down_opera_proxy_linux if _is_linux_root_runtime() else None)
+    if teardown_op is not None:
+        try:
+            teardown_op(state_dir)
+        except Exception:
+            pass
+
+    prober = proxy_prober or (_probe_proxy_trace_runtime if _is_linux_root_runtime() else None)
+    ok = True
+    trace_info: dict[str, str] = {"ip": "", "loc": ""}
+    last_err = ""
+    if prober is not None:
+        ok, trace_info, last_err = prober(
+            str(proxy_cfg["upstream_type"]),
+            str(proxy_cfg["host"]),
+            int(proxy_cfg["port"]),
+            str(proxy_cfg.get("username") or ""),
+            str(proxy_cfg.get("password") or ""),
+        )
+
+    state_obj = {
+        "mode": "custom_proxy",
+        "status": "active" if ok else "degraded",
+        "exit_ip": trace_info.get("ip", ""),
+        "exit_country": (trace_info.get("loc") or "").upper()[:2],
+        "warp_plus": False,
+        "endpoint": str(proxy_cfg["endpoint"]),
+        "masked_proxy_url": str(proxy_cfg["masked_url"]),
+        "peer_node_id": "",
+        "peer_name": "",
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
+        "last_error": "" if ok else (last_err or "Прокси-сервер не ответил на контрольный запрос (включён авто-резерв)."),
+        "updated_at": int(time.time() * 1000),
+    }
+    _save_local_wg_state(state_dir, state_obj)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
+
+
+def set_bypass_failover_policy(
+    state_dir: Path,
+    failover_policy: str,
+    *,
+    role: str = "exit",
+    node_country: str = "",
+) -> dict[str, Any]:
+    """Update automatic survivability policy (`cluster_then_direct` | `direct_only`)."""
+    clean_pol = (failover_policy or "").strip().lower()
+    if clean_pol not in VALID_FAILOVER_POLICIES:
+        raise ValueError(f"Недопустимая политика резервирования: {failover_policy!r}")
+    saved = _load_saved_wg_json(state_dir)
+    updates: dict[str, Any] = {
+        "failover_policy": clean_pol,
+        "updated_at": int(time.time() * 1000),
+    }
+    if clean_pol == "direct_only" and saved.get("status") == "failover_peer":
+        updates["status"] = "degraded"
+        updates["failover_peer_node_id"] = ""
+        updates["failover_peer_name"] = ""
+        updates["failover_peer_endpoint"] = ""
+    _save_local_wg_state(state_dir, updates)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
+
+
 def enable_warp_tunnel(
     state_dir: Path,
     *,
     license_key: str = "",
     role: str = "exit",
+    node_country: str = "",
     http_requester: Callable[..., dict[str, Any]] | None = None,
     keypair_gen: Callable[[], tuple[str, str]] = generate_wg_keypair,
     trace_prober: Callable[[], tuple[bool, dict[str, str], str]] | None = None,
     netns_applier: Callable[[Path, dict[str, Any], str], None] | None = None,
+    opera_teardown: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Enable 1-click Cloudflare WARP (+ optional WARP+) on this node and verify tunnel connectivity."""
+    teardown_op = opera_teardown or (_tear_down_opera_proxy_linux if _is_linux_root_runtime() else None)
+    if teardown_op is not None:
+        try:
+            teardown_op(state_dir)
+        except Exception:
+            pass
+
     profile = register_or_update_warp_profile(
         state_dir,
         license_key=license_key,
@@ -884,11 +1416,17 @@ def enable_warp_tunnel(
         "exit_country": trace_info.get("loc", "").upper()[:2],
         "warp_plus": bool(profile.get("warp_plus")) or trace_info.get("warp") == "plus",
         "endpoint": chosen_ep,
-        "last_error": "" if ok else (last_err or "WARP не ответил на рукопожатие (включён прямой Fail-Open)."),
+        "peer_node_id": "",
+        "peer_name": "",
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
+        "last_error": "" if ok else (last_err or "WARP не ответил на рукопожатие (включён авто-резерв)."),
         "updated_at": int(time.time() * 1000),
     }
     _save_local_wg_state(state_dir, state_obj)
-    return get_local_wg_state(state_dir, role=role)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
 
 
 def enable_custom_wg_tunnel(
@@ -896,15 +1434,24 @@ def enable_custom_wg_tunnel(
     raw_wg_conf: str,
     *,
     role: str = "exit",
+    node_country: str = "",
     own_ips: set[str] | None = None,
     trace_prober: Callable[[], tuple[bool, dict[str, str], str]] | None = None,
     netns_applier: Callable[[Path, dict[str, Any], str], None] | None = None,
+    opera_teardown: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Validate and activate a custom WireGuard `[Interface]/[Peer]` config inside `netns combain-warp`."""
     profile = parse_custom_wg_conf(raw_wg_conf, own_ips=own_ips)
     warp_dir = state_dir / "warp"
     _write_secret_file(warp_dir / "custom_wg.conf", raw_wg_conf.strip() + "\n")
     _write_secret_file(warp_dir / "wg_tunnel.json", json.dumps(profile, indent=2, ensure_ascii=False) + "\n")
+
+    teardown_op = opera_teardown or (_tear_down_opera_proxy_linux if _is_linux_root_runtime() else None)
+    if teardown_op is not None:
+        try:
+            teardown_op(state_dir)
+        except Exception:
+            pass
 
     applier = netns_applier or (_bring_up_netns_linux if _is_linux_root_runtime() else None)
     prober = trace_prober or (_probe_netns_trace_linux if _is_linux_root_runtime() else None)
@@ -928,24 +1475,38 @@ def enable_custom_wg_tunnel(
         "exit_country": trace_info.get("loc", "").upper()[:2],
         "warp_plus": False,
         "endpoint": profile["endpoint"],
-        "last_error": "" if ok else (last_err or "WireGuard-пир не ответил (включён прямой Fail-Open)."),
+        "peer_node_id": "",
+        "peer_name": "",
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
+        "last_error": "" if ok else (last_err or "WireGuard-пир не ответил (включён авто-резерв)."),
         "updated_at": int(time.time() * 1000),
     }
     _save_local_wg_state(state_dir, state_obj)
-    return get_local_wg_state(state_dir, role=role)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
 
 
 def disable_wg_tunnel(
     state_dir: Path,
     *,
     role: str = "exit",
+    node_country: str = "",
     netns_teardown: Callable[[Path], None] | None = None,
+    opera_teardown: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
-    """Tear down `combain-warp` netns while keeping cached WARP registration / custom_wg.conf for instant re-enable."""
+    """Stop active Bypass engine (`combain-warp` netns / `combain-opera-proxy`) while keeping cached credentials."""
     teardown = netns_teardown or (_tear_down_netns_linux if _is_linux_root_runtime() else None)
     if teardown is not None:
         try:
             teardown(state_dir)
+        except Exception:
+            pass
+    teardown_op = opera_teardown or (_tear_down_opera_proxy_linux if _is_linux_root_runtime() else None)
+    if teardown_op is not None:
+        try:
+            teardown_op(state_dir)
         except Exception:
             pass
     state_obj = {
@@ -955,14 +1516,20 @@ def disable_wg_tunnel(
         "exit_country": "",
         "warp_plus": False,
         "endpoint": "",
+        "peer_node_id": "",
+        "peer_name": "",
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
         "last_error": "",
         "updated_at": int(time.time() * 1000),
     }
     _save_local_wg_state(state_dir, state_obj)
-    return get_local_wg_state(state_dir, role=role)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
 
 
-def _probe_tcp_endpoint(endpoint: str, timeout_sec: float = 3.0) -> tuple[bool, str]:
+def _probe_tcp_endpoint(endpoint: str, timeout_sec: float = 2.5) -> tuple[bool, str]:
     """Verify TCP reachability of `<host_or_ip>:<port>` (e.g. `10.99.0.2:443` over `wg-mesh0`)."""
     parsed = urllib.parse.urlsplit(f"//{endpoint.strip()}")
     host = (parsed.hostname or "").strip()
@@ -985,13 +1552,14 @@ def enable_mesh_peer_tunnel(
     peer_public_ip: str,
     peer_country: str,
     role: str = "exit",
+    node_country: str = "",
     tcp_prober: Callable[[str], tuple[bool, str]] | None = None,
     netns_teardown: Callable[[Path], None] | None = None,
+    opera_teardown: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """
-    Route `🟣 Байпас WG` groups over Combain's encrypted `wg-mesh0` tunnel directly to a clean foreign Combain
-    `exit` peer (`<peer_mesh_ip>:443`), tearing down any unused local `combain-warp` netns.
-    Ideal when a VPS hoster registered a `RU` RIPE geofeed causing Cloudflare WARP to also assign a `(RU)` pool.
+    Route `🟣 Байпас` groups over Combain's encrypted `wg-mesh0` tunnel directly to a clean foreign Combain
+    `exit` peer (`<peer_mesh_ip>:443`), tearing down any unused local `combain-warp` netns or `opera-proxy`.
     """
     clean_ip = (peer_target_ip or "").strip().split("/")[0].strip().strip("[]")
     ip_obj = ipaddress.ip_address(clean_ip)
@@ -1001,6 +1569,12 @@ def enable_mesh_peer_tunnel(
     if teardown is not None:
         try:
             teardown(state_dir)
+        except Exception:
+            pass
+    teardown_op = opera_teardown or (_tear_down_opera_proxy_linux if _is_linux_root_runtime() else None)
+    if teardown_op is not None:
+        try:
+            teardown_op(state_dir)
         except Exception:
             pass
 
@@ -1019,108 +1593,262 @@ def enable_mesh_peer_tunnel(
         "endpoint": ep,
         "peer_node_id": (peer_node_id or "").strip(),
         "peer_name": (peer_name or "").strip(),
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
         "last_error": "" if ok else (err_msg or "Соседняя нода кластера недоступна по порту 443 (активен Fail-Open)."),
         "updated_at": int(time.time() * 1000),
     }
     _save_local_wg_state(state_dir, state_obj)
-    return get_local_wg_state(state_dir, role=role)
+    return get_local_wg_state(state_dir, role=role, node_country=node_country)
+
+
+def _select_healthy_failover_peer(
+    db: Any | None,
+    local_node_id: str,
+    p_tcp: Callable[[str], tuple[bool, str]] | None,
+) -> dict[str, str] | None:
+    """Find an online foreign Combain `exit` peer (`country_code != 'RU'`, no loop) responding on `:443`."""
+    if db is None or p_tcp is None:
+        return None
+    try:
+        candidates = db.get_healthy_nodes(local_node_id=local_node_id)
+    except Exception:
+        return None
+
+    for cand in candidates:
+        cid = str(cand.get("node_id") or "").strip()
+        if not cid or cid == local_node_id:
+            continue
+        if str(cand.get("role") or "exit") != "exit":
+            continue
+        cc = str(cand.get("country_code") or "").strip().upper()
+        if cc == "RU":
+            continue
+        if str(cand.get("wg_mode") or "off") == "mesh_peer":
+            continue
+        raw_target = str(cand.get("mesh_ip") or cand.get("public_ip") or "").strip().split("/")[0].strip().strip("[]")
+        if not raw_target or "://" in raw_target:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(raw_target)
+            ep = f"[{ip_obj.compressed}]:443" if ip_obj.version == 6 else f"{ip_obj.compressed}:443"
+        except ValueError:
+            continue
+        ok_peer, _ = p_tcp(ep)
+        if ok_peer:
+            return {
+                "node_id": cid,
+                "name": str(cand.get("name") or cid),
+                "endpoint": ep,
+                "exit_ip": str(cand.get("public_ip") or raw_target).strip(),
+                "exit_country": cc[:2],
+            }
+    return None
 
 
 def check_wg_tunnel_health(
     state_dir: Path,
     *,
     role: str = "exit",
+    node_country: str = "",
+    db: Any | None = None,
+    local_node_id: str = "",
+    explicit_manual_check: bool = False,
     trace_prober: Callable[[], tuple[bool, dict[str, str], str]] | None = None,
+    proxy_prober: Callable[..., tuple[bool, dict[str, str], str]] | None = None,
     tcp_prober: Callable[[str], tuple[bool, str]] | None = None,
     netns_applier: Callable[[Path, dict[str, Any], str], None] | None = None,
+    opera_applier: Callable[[Path, str], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """
-    Probe active WG/WARP or `mesh_peer` tunnel health (used by both Web Admin `[Проверить]` button and 45s watchdog).
-    Attempts 1 automatic self-heal on failure. Returns `(wg_local_state, status_transitioned)`.
+    3-Tier Survivability Healthcheck (used by Web Admin `[🔄 Проверить]` and 45s background watchdog):
+      - Tier 1: Probe active primary engine (`opera_auto` / `custom_proxy` / `warp_auto` / `custom_wg` / `mesh_peer`)
+        with 1 local self-heal attempt on failure.
+      - Tier 2 (`status = "failover_peer"`): If primary engine still fails AND `failover_policy == "cluster_then_direct"`,
+        seamlessly fail over `🟣 Байпас` groups to a healthy foreign Combain `exit` peer over `wg-mesh0`.
+      - Tier 3 (`status = "degraded"`): Graceful Direct Fail-Open (`*:443`) if no cluster exit peer is available.
+      - Anti-Flap Switchback: Requires 2 consecutive healthy watchdog probes (or 1 explicit manual check) to switch back.
+    Returns `(wg_local_state, routing_transitioned)`.
     """
-    cur = get_local_wg_state(state_dir, role=role)
-    if cur["mode"] == "off":
+    saved_raw = _load_saved_wg_json(state_dir)
+    cur = get_local_wg_state(state_dir, role=role, node_country=node_country)
+    mode = cur["mode"]
+    if mode == "off":
         return cur, False
 
     prev_status = cur["status"]
+    prev_failover_ep = str(saved_raw.get("failover_peer_endpoint") or "")
+    prev_streak = int(saved_raw.get("recovery_streak") or 0)
+    p_tcp = tcp_prober or (_probe_tcp_endpoint if _is_linux_root_runtime() else None)
 
-    if cur["mode"] == "mesh_peer":
-        p_tcp = tcp_prober or (_probe_tcp_endpoint if _is_linux_root_runtime() else None)
+    primary_ok = False
+    trace_info: dict[str, str] = {}
+    err_msg = ""
+    chosen_ep = cur["endpoint"]
+
+    if mode == "mesh_peer":
         if p_tcp is None:
             return cur, False
-        ok, err_msg = p_tcp(cur["endpoint"])
-        new_status = "active" if ok else "degraded"
-        state_obj = {
-            "mode": "mesh_peer",
-            "status": new_status,
-            "exit_ip": cur["exit_ip"],
-            "exit_country": cur["exit_country"],
-            "warp_plus": False,
-            "endpoint": cur["endpoint"],
-            "peer_node_id": cur.get("peer_node_id", ""),
-            "peer_name": cur.get("peer_name", ""),
-            "last_error": "" if ok else (err_msg or "Соседняя нода кластера не отвечает по wg-mesh0 :443."),
+        primary_ok, err_msg = p_tcp(cur["endpoint"])
+        if primary_ok:
+            trace_info = {"ip": cur["exit_ip"], "loc": cur["exit_country"]}
+    elif mode == "opera_auto":
+        p_proxy = proxy_prober or (_probe_proxy_trace_runtime if _is_linux_root_runtime() else None)
+        op_apply = opera_applier or (_bring_up_opera_proxy_linux if _is_linux_root_runtime() else None)
+        if p_proxy is None:
+            return cur, False
+        primary_ok, trace_info, err_msg = p_proxy("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
+        if not primary_ok and op_apply is not None:
+            try:
+                op_apply(state_dir, cur["opera_region"])
+                primary_ok, trace_info, err_msg = p_proxy("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
+            except Exception as exc:
+                err_msg = str(exc)
+        chosen_ep = OPERA_PROXY_LISTEN
+    elif mode == "custom_proxy":
+        p_proxy = proxy_prober or (_probe_proxy_trace_runtime if _is_linux_root_runtime() else None)
+        if p_proxy is None:
+            return cur, False
+        custom_proxy_path = state_dir / "warp" / "custom_proxy.json"
+        proxy_cfg: dict[str, Any] = {}
+        if custom_proxy_path.is_file():
+            try:
+                proxy_cfg = json.loads(custom_proxy_path.read_text(encoding="utf-8"))
+            except Exception:
+                proxy_cfg = {}
+        if not proxy_cfg.get("host") or not proxy_cfg.get("port"):
+            primary_ok = False
+            err_msg = "Отсутствует конфигурация пользовательского прокси."
+        else:
+            primary_ok, trace_info, err_msg = p_proxy(
+                str(proxy_cfg["upstream_type"]),
+                str(proxy_cfg["host"]),
+                int(proxy_cfg["port"]),
+                str(proxy_cfg.get("username") or ""),
+                str(proxy_cfg.get("password") or ""),
+            )
+            chosen_ep = str(proxy_cfg.get("endpoint") or chosen_ep)
+    else:
+        # `warp_auto` or `custom_wg` inside `ip netns combain-warp`
+        prober = trace_prober or (_probe_netns_trace_linux if _is_linux_root_runtime() else None)
+        applier = netns_applier or (_bring_up_netns_linux if _is_linux_root_runtime() else None)
+        if prober is None:
+            return cur, False
+        if _is_linux_root_runtime():
+            netns_etc_dir = Path(f"/etc/netns/{WARP_NETNS_NAME}")
+            if not (netns_etc_dir / "resolv.conf").is_file():
+                netns_etc_dir.mkdir(parents=True, exist_ok=True)
+                (netns_etc_dir / "resolv.conf").write_text(
+                    "nameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 8.8.8.8\n",
+                    encoding="utf-8",
+                )
+        primary_ok, trace_info, err_msg = prober()
+        profile_path = state_dir / "warp" / "wg_tunnel.json"
+        profile: dict[str, Any] = {}
+        if profile_path.is_file():
+            try:
+                profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            except Exception:
+                profile = {}
+        if not primary_ok and applier is not None and profile:
+            heal_eps = (
+                list(CF_FALLBACK_ENDPOINTS)
+                if mode == "warp_auto"
+                else [str(profile.get("endpoint") or cur["endpoint"])]
+            )
+            for ep in heal_eps:
+                if not ep:
+                    continue
+                try:
+                    applier(state_dir, profile, ep)
+                    primary_ok, trace_info, err_msg = prober()
+                    if primary_ok:
+                        chosen_ep = ep
+                        break
+                except Exception as exc:
+                    err_msg = str(exc)
+
+    if primary_ok:
+        # Anti-Flap Switchback Hysteresis: require 2 consecutive background passes when returning from failover/degraded
+        if prev_status in ("failover_peer", "degraded") and not explicit_manual_check:
+            new_streak = prev_streak + 1
+            if new_streak < 2:
+                # Keep current backup route for 1 more check cycle unless failover peer itself died
+                keep_peer_alive = True
+                if prev_status == "failover_peer" and prev_failover_ep and p_tcp is not None:
+                    keep_peer_alive, _ = p_tcp(prev_failover_ep)
+                if prev_status != "failover_peer" or keep_peer_alive:
+                    _save_local_wg_state(
+                        state_dir,
+                        {
+                            "recovery_streak": new_streak,
+                            "updated_at": int(time.time() * 1000),
+                        },
+                    )
+                    return get_local_wg_state(state_dir, role=role, node_country=node_country), False
+
+        new_status = "active"
+        state_obj: dict[str, Any] = {
+            "mode": mode,
+            "status": "active",
+            "exit_ip": trace_info.get("ip") or cur["exit_ip"],
+            "exit_country": (trace_info.get("loc") or "").upper()[:2] or cur["exit_country"],
+            "warp_plus": (bool(cur["warp_plus"]) or trace_info.get("warp") == "plus") if mode == "warp_auto" else False,
+            "endpoint": chosen_ep,
+            "failover_peer_node_id": "",
+            "failover_peer_name": "",
+            "failover_peer_endpoint": "",
+            "recovery_streak": 0,
+            "last_error": "",
             "updated_at": int(time.time() * 1000),
         }
         _save_local_wg_state(state_dir, state_obj)
-        return get_local_wg_state(state_dir, role=role), (prev_status != new_status)
+        updated = get_local_wg_state(state_dir, role=role, node_country=node_country)
+        return updated, (prev_status != new_status)
 
-    prober = trace_prober or (_probe_netns_trace_linux if _is_linux_root_runtime() else None)
-    applier = netns_applier or (_bring_up_netns_linux if _is_linux_root_runtime() else None)
+    # Primary engine failed -> evaluate Tier 2 (`failover_peer`) then Tier 3 (`degraded` Fail-Open)
+    backup_peer: dict[str, str] | None = None
+    if cur["failover_policy"] == "cluster_then_direct" and mode != "mesh_peer":
+        backup_peer = _select_healthy_failover_peer(db, local_node_id, p_tcp)
 
-    if prober is None:
-        return cur, False
+    if backup_peer is not None:
+        new_status = "failover_peer"
+        new_failover_ep = backup_peer["endpoint"]
+        state_obj = {
+            "mode": mode,
+            "status": "failover_peer",
+            "exit_ip": backup_peer["exit_ip"],
+            "exit_country": backup_peer["exit_country"],
+            "endpoint": chosen_ep,
+            "failover_peer_node_id": backup_peer["node_id"],
+            "failover_peer_name": backup_peer["name"],
+            "failover_peer_endpoint": new_failover_ep,
+            "recovery_streak": 0,
+            "last_error": err_msg or "Основной движок недоступен — трафик временно защищён резервной нодой кластера.",
+            "updated_at": int(time.time() * 1000),
+        }
+        _save_local_wg_state(state_dir, state_obj)
+        updated = get_local_wg_state(state_dir, role=role, node_country=node_country)
+        return updated, (prev_status != new_status or prev_failover_ep != new_failover_ep)
 
-    if _is_linux_root_runtime():
-        netns_etc_dir = Path(f"/etc/netns/{WARP_NETNS_NAME}")
-        if not (netns_etc_dir / "resolv.conf").is_file():
-            netns_etc_dir.mkdir(parents=True, exist_ok=True)
-            (netns_etc_dir / "resolv.conf").write_text(
-                "nameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 8.8.8.8\n",
-                encoding="utf-8",
-            )
-
-    ok, trace_info, err_msg = prober()
-    profile_path = state_dir / "warp" / "wg_tunnel.json"
-    profile: dict[str, Any] = {}
-    if profile_path.is_file():
-        try:
-            profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        except Exception:
-            profile = {}
-
-    if not ok and applier is not None and profile:
-        # Attempt automatic endpoint self-heal
-        heal_eps = (
-            list(CF_FALLBACK_ENDPOINTS)
-            if cur["mode"] == "warp_auto"
-            else [str(profile.get("endpoint") or cur["endpoint"])]
-        )
-        for ep in heal_eps:
-            if not ep:
-                continue
-            try:
-                applier(state_dir, profile, ep)
-                ok, trace_info, err_msg = prober()
-                if ok:
-                    cur["endpoint"] = ep
-                    break
-            except Exception as exc:
-                err_msg = str(exc)
-
-    new_status = "active" if ok else "degraded"
+    new_status = "degraded"
     state_obj = {
-        "mode": cur["mode"],
-        "status": new_status,
-        "exit_ip": trace_info.get("ip") or (cur["exit_ip"] if ok else ""),
-        "exit_country": (trace_info.get("loc") or "").upper()[:2] or (cur["exit_country"] if ok else ""),
-        "warp_plus": bool(cur["warp_plus"]) or trace_info.get("warp") == "plus",
-        "endpoint": cur["endpoint"],
-        "last_error": "" if ok else (err_msg or "Потеряно рукопожатие WG (активен прямой Fail-Open)."),
+        "mode": mode,
+        "status": "degraded",
+        "exit_ip": "",
+        "exit_country": "",
+        "endpoint": chosen_ep,
+        "failover_peer_node_id": "",
+        "failover_peer_name": "",
+        "failover_peer_endpoint": "",
+        "recovery_streak": 0,
+        "last_error": err_msg or "Основной движок недоступен (включён прямой выход Fail-Open).",
         "updated_at": int(time.time() * 1000),
     }
     _save_local_wg_state(state_dir, state_obj)
-    updated = get_local_wg_state(state_dir, role=role)
+    updated = get_local_wg_state(state_dir, role=role, node_country=node_country)
     return updated, (prev_status != new_status)
 
 
@@ -1341,6 +2069,139 @@ def _reload_sniproxy_unit(
     return res.returncode == 0
 
 
+def resolve_wg_upstream_target(state_dir: Path, wg_local: dict[str, Any] | None = None) -> str:
+    """
+    Resolve main `/etc/sniproxy.conf` `wg_upstream` target (`127.0.0.1:14444` | `10.200.99.2:14443` | `<peer>:443`)
+    for the active engine or Tier-2 `failover_peer`.
+    """
+    st = wg_local if wg_local is not None else get_local_wg_state(state_dir)
+    saved_raw = _load_saved_wg_json(state_dir)
+    if st.get("status") == "failover_peer":
+        fb_ep = str(saved_raw.get("failover_peer_endpoint") or "").strip()
+        if fb_ep:
+            return fb_ep
+    mode = str(st.get("mode") or "off")
+    if mode in ("opera_auto", "custom_proxy"):
+        return SNI_BRIDGE_LISTEN
+    if mode == "mesh_peer":
+        return str(st.get("endpoint") or SNIPROXY_WARP_LISTEN)
+    return SNIPROXY_WARP_LISTEN
+
+
+def build_sni_bridge_config(
+    state_dir: Path,
+    *,
+    wg_local: dict[str, Any],
+    allowed_domains: list[str],
+) -> dict[str, Any]:
+    """Build frozen `<state_dir>/warp/sni_bridge.json` dict (`#80` Section 2.2)."""
+    saved_raw = _load_saved_wg_json(state_dir)
+    mode = str(wg_local.get("mode") or "off")
+    status = str(wg_local.get("status") or "off")
+
+    upstream_type = "direct"
+    upstream_host = OPERA_PROXY_LISTEN_HOST
+    upstream_port = OPERA_PROXY_LISTEN_PORT
+    upstream_username = ""
+    upstream_password = ""
+    mesh_peer_addr = ""
+
+    if status == "failover_peer":
+        fb_ep = str(saved_raw.get("failover_peer_endpoint") or "").strip()
+        if fb_ep:
+            upstream_type = "mesh_peer"
+            mesh_peer_addr = fb_ep
+    elif status == "active":
+        if mode == "opera_auto":
+            upstream_type = "http_connect"
+            upstream_host = OPERA_PROXY_LISTEN_HOST
+            upstream_port = OPERA_PROXY_LISTEN_PORT
+        elif mode == "custom_proxy":
+            custom_proxy_path = state_dir / "warp" / "custom_proxy.json"
+            proxy_cfg: dict[str, Any] = {}
+            if custom_proxy_path.is_file():
+                try:
+                    proxy_cfg = json.loads(custom_proxy_path.read_text(encoding="utf-8"))
+                except Exception:
+                    proxy_cfg = {}
+            if proxy_cfg.get("host") and proxy_cfg.get("port"):
+                upstream_type = str(proxy_cfg.get("upstream_type") or "socks5")
+                upstream_host = str(proxy_cfg["host"])
+                upstream_port = int(proxy_cfg["port"])
+                upstream_username = str(proxy_cfg.get("username") or "")
+                upstream_password = str(proxy_cfg.get("password") or "")
+        elif mode in ("warp_auto", "custom_wg"):
+            upstream_type = "wg_netns"
+        elif mode == "mesh_peer":
+            ep = str(wg_local.get("endpoint") or "").strip()
+            if ep:
+                upstream_type = "mesh_peer"
+                mesh_peer_addr = ep
+
+    return {
+        "sni_listen_host": SNI_BRIDGE_LISTEN_HOST,
+        "sni_listen_port": SNI_BRIDGE_LISTEN_PORT,
+        "xray_socks_host": XRAY_BYPASS_SOCKS_HOST,
+        "xray_socks_port": XRAY_BYPASS_SOCKS_PORT,
+        "allowed_domains": list(allowed_domains),
+        "upstream_type": upstream_type,
+        "upstream_host": upstream_host,
+        "upstream_port": int(upstream_port),
+        "upstream_username": upstream_username,
+        "upstream_password": upstream_password,
+        "wg_netns_name": WARP_NETNS_NAME,
+        "wg_sniproxy_addr": SNIPROXY_WARP_LISTEN,
+        "mesh_peer_addr": mesh_peer_addr,
+    }
+
+
+def _ensure_sni_bridge_service_linux(state_dir: Path, project_root: Path, *, should_run: bool) -> None:
+    """Ensure `combain-sni-bridge.service` (`127.0.0.1:14444` + `:14445`) is installed and running on Linux."""
+    bridge_script = project_root / "scripts" / "py_helpers" / "sni_proxy_bridge.py"
+    if not bridge_script.is_file():
+        return
+    unit_path = Path("/etc/systemd/system/combain-sni-bridge.service")
+    cfg_path = state_dir / "warp" / "sni_bridge.json"
+    if not should_run:
+        if unit_path.is_file():
+            subprocess.run(
+                ["systemctl", "disable", "--now", "combain-sni-bridge.service"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        return
+
+    desired_unit = (
+        "[Unit]\n"
+        "Description=Server-Combain Universal SNI & Xray Bypass Bridge (127.0.0.1:14444/14445)\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={sys.executable} {bridge_script} --config {cfg_path}\n"
+        "Restart=always\n"
+        "RestartSec=2\n"
+        "LimitNOFILE=262144\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    unit_changed = not unit_path.is_file() or unit_path.read_text(encoding="utf-8", errors="ignore") != desired_unit
+    if unit_changed:
+        unit_path.write_text(desired_unit, encoding="utf-8")
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10, check=False)
+
+    subprocess.run(["systemctl", "enable", "combain-sni-bridge.service"], capture_output=True, timeout=10, check=False)
+    is_act = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "combain-sni-bridge.service"],
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    if is_act.returncode != 0 or unit_changed:
+        subprocess.run(["systemctl", "restart", "combain-sni-bridge.service"], capture_output=True, timeout=10, check=False)
+
+
 def reconcile_local_dns_routing(
     db: Any,
     state_dir: Path,
@@ -1350,13 +2211,16 @@ def reconcile_local_dns_routing(
     agh_config_path: Path | None = None,
     agh_api_base_url: str = "http://127.0.0.1:3000",
     sniproxy_conf_path: Path | None = None,
+    xui_db_path: Path | None = None,
     defer_main_sniproxy_restart: bool = False,
 ) -> dict[str, Any]:
     """
-    Atomically compile & apply 3-way DNS routing rules for `local_node_id` to:
-      1. `sniproxy-warp.conf` (inside `netns combain-warp` on `10.200.99.2:14443`)
-      2. AdGuard Home (`POST 127.0.0.1:3000/control/filtering/set_rules` live in <10 ms, or YAML fallback)
-      3. Main `/etc/sniproxy.conf` (validated with `-t` and restarted cleanly if changed)
+    Atomically compile & apply 3-way DNS routing rules for `local_node_id` across all 5 runtime planes:
+      1. `<state_dir>/warp/sni_bridge.json` (`0600`, hot-reloaded by `combain-sni-bridge.service` on `:14444`/`:14445`)
+      2. `sniproxy-warp.conf` (inside `netns combain-warp` on `10.200.99.2:14443` when WG/WARP is active)
+      3. AdGuard Home (`POST 127.0.0.1:3000/control/filtering/set_rules` live in <10 ms, or YAML fallback)
+      4. Main `/etc/sniproxy.conf` (SHA-256 diffed — 0 restarts when switching Opera regions or proxies!)
+      5. Local Xray / 3x-ui `/etc/x-ui/x-ui.db` (`combain-bypass` `:14445` + `ru_telemetry_block`)
     Safe to invoke on Windows/macOS test harnesses without root (updates provided temp config paths / mock HTTP API).
     """
     proj_root = project_root or REPO_ROOT
@@ -1370,28 +2234,51 @@ def reconcile_local_dns_routing(
         env_map = _parse_simple_env(state_dir / "state.env")
 
         role = str((node or {}).get("role") or env_map.get("MESH_ROLE") or "exit")
-        wg_local = get_local_wg_state(state_dir, role=role)
-        wg_active = wg_local["mode"] != "off" and wg_local["status"] == "active"
-        wg_upstream_target = (
-            str(wg_local.get("endpoint") or SNIPROXY_WARP_LISTEN)
-            if wg_local["mode"] == "mesh_peer"
-            else SNIPROXY_WARP_LISTEN
-        )
+        node_cc = str((node or {}).get("country_code") or env_map.get("SERVER_COUNTRY") or "")
+        wg_local = get_local_wg_state(state_dir, role=role, node_country=node_cc)
+        wg_active = wg_local["mode"] != "off" and wg_local["status"] in ("active", "failover_peer")
+        wg_upstream_target = resolve_wg_upstream_target(state_dir, wg_local)
 
         compiled = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_active)
         wg_domains = compiled["wg_domains"]
         proxy_domains = compiled["proxy_domains"]
         all_rewritten = compiled["all_rewritten_domains"]
         direct_exceptions = compiled["direct_exception_domains"]
+        wg_exceptions = compiled.get("wg_exception_domains", [])
+
+        # Also compute configured wg_domains (as if active) so `sni_bridge.json` keeps allowlist ready during failover
+        configured_wg_domains = (
+            wg_domains
+            if wg_active
+            else db.compile_effective_node_routing(nid, wg_tunnel_active=True)["wg_domains"]
+        )
 
         server_ip = str(env_map.get("SERVER_IP") or (node or {}).get("public_ip") or "").strip()
         server_ipv6 = str(env_map.get("SERVER_IPV6") or (node or {}).get("public_ipv6") or "").strip()
         base_domain = str(env_map.get("BASE_DOMAIN") or (node or {}).get("base_domain") or "").strip()
         dns_domain = str(env_map.get("DNS_DOMAIN") or (node or {}).get("dns_domain") or base_domain).strip()
 
-        # 1. Update sniproxy-warp.conf inside state_dir/warp/ (for netns modes warp_auto / custom_wg)
         warp_dir = state_dir / "warp"
         warp_dir.mkdir(parents=True, exist_ok=True)
+
+        # 0. Write `sni_bridge.json` (`0600`) & ensure `combain-sni-bridge.service` on Linux
+        bridge_cfg = build_sni_bridge_config(
+            state_dir,
+            wg_local=wg_local,
+            allowed_domains=configured_wg_domains,
+        )
+        _write_secret_file(
+            warp_dir / "sni_bridge.json",
+            json.dumps(bridge_cfg, indent=2, ensure_ascii=False) + "\n",
+        )
+        if _is_linux_root_runtime():
+            _ensure_sni_bridge_service_linux(
+                state_dir,
+                proj_root,
+                should_run=bool(wg_local["mode"] != "off" or configured_wg_domains),
+            )
+
+        # 1. Update sniproxy-warp.conf inside state_dir/warp/ (for netns modes warp_auto / custom_wg)
         profile_dns = ["1.1.1.1", "1.0.0.1"]
         prof_file = warp_dir / "wg_tunnel.json"
         if prof_file.is_file():
@@ -1403,7 +2290,8 @@ def reconcile_local_dns_routing(
                 pass
         sni_warp_path = warp_dir / "sniproxy-warp.conf"
         sni_warp_hash_file = warp_dir / "sniproxy-warp.applied_sha256"
-        new_warp_txt = render_sniproxy_warp_conf(wg_domains if wg_local["mode"] != "mesh_peer" else [], profile_dns)
+        use_warp_sni = wg_local["status"] == "active" and wg_local["mode"] in ("warp_auto", "custom_wg")
+        new_warp_txt = render_sniproxy_warp_conf(wg_domains if use_warp_sni else [], profile_dns)
         new_warp_hash = hashlib.sha256(new_warp_txt.encode("utf-8")).hexdigest()
         applied_warp_hash = (
             sni_warp_hash_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -1413,7 +2301,7 @@ def reconcile_local_dns_routing(
         sni_warp_tmp = warp_dir / "sniproxy-warp.conf.tmp"
         sni_warp_tmp.write_text(new_warp_txt, encoding="utf-8")
         os.replace(sni_warp_tmp, sni_warp_path)
-        if wg_active and wg_local["mode"] in ("warp_auto", "custom_wg") and _is_linux_root_runtime():
+        if use_warp_sni and _is_linux_root_runtime():
             if _reload_sniproxy_unit(
                 "combain-sniproxy-warp.service",
                 sni_warp_path,
@@ -1529,11 +2417,27 @@ def reconcile_local_dns_routing(
             if sni_applied:
                 sni_main_hash_file.write_text(new_main_hash + "\n", encoding="utf-8")
 
+        # 4. Sync server-side Xray (`combain-bypass` 127.0.0.1:14445 + `ru_telemetry_block`) in x-ui.db
+        eff_xui_db = xui_db_path if xui_db_path is not None else (
+            Path("/etc/x-ui/x-ui.db") if _is_linux_root_runtime() else None
+        )
+        xray_res: dict[str, Any] = {"updated": False, "reloaded": "skipped"}
+        if eff_xui_db is not None and eff_xui_db.is_file():
+            xray_res = sync_xray_bypass_routing(
+                eff_xui_db,
+                wg_domains=wg_domains,
+                wg_exception_domains=wg_exceptions,
+                active_geo_domains=all_rewritten,
+                apply_live=_is_linux_root_runtime(),
+            )
+
         return {
             "wg_active": wg_active,
+            "wg_upstream": wg_upstream_target if wg_active else "*:443",
             "wg_domains_count": len(wg_domains),
             "proxy_domains_count": len(proxy_domains),
             "direct_exceptions_count": len(direct_exceptions),
             "adguard_apply": agh_applied_mode,
             "sniproxy_reloaded": sni_applied,
+            "xray_sync": xray_res,
         }

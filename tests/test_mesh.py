@@ -1977,7 +1977,9 @@ class TestCombainMesh(unittest.TestCase):
             self.assertNotIn(b"adm-usa-secret", raw_cboot)
             self.assertNotIn(b"adm-de-different", raw_cboot)
 
-            # 4. Switch Google Gemini -> wg (with auto_enable_warp=True) and ip_checkers -> direct on USA!
+            # 4. Switch Google Gemini -> wg (with auto_enable_bypass) and ip_checkers -> direct on USA!
+            # Default 1-click auto-provision on US node activates `opera_auto` (`AM` -> `127.0.0.1:14444`),
+            # then explicit `enable_warp` switches to `warp_auto` (`10.200.99.2:14443`).
             st_modes, _, raw_modes = _http_request(
                 f"{usa_adm}/api/dns/rules",
                 method="POST",
@@ -1995,7 +1997,20 @@ class TestCombainMesh(unittest.TestCase):
                 ).encode(),
             )
             self.assertEqual(st_modes, 200)
-            ov_after = json.loads(raw_modes)["overview"]
+            ov_opera_auto = json.loads(raw_modes)["overview"]
+            self.assertEqual(ov_opera_auto["wg_local"]["mode"], "opera_auto")
+            self.assertEqual(ov_opera_auto["wg_local"]["opera_region"], "AM")
+            self.assertEqual(ov_opera_auto["wg_local"]["status"], "active")
+            self.assertIn(r"^gemini\.google\.com$ 127.0.0.1:14444", usa_sni_conf.read_text(encoding="utf-8"))
+
+            st_ew, _, raw_ew = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=usa_hdrs,
+                body=json.dumps({"action": "enable_warp"}).encode(),
+            )
+            self.assertEqual(st_ew, 200)
+            ov_after = json.loads(raw_ew)["overview"]
             self.assertEqual(ov_after["wg_local"]["mode"], "warp_auto")
             self.assertEqual(ov_after["wg_local"]["status"], "active")
             self.assertEqual(ov_after["wg_local"]["exit_ip"], "104.28.201.99")
@@ -2166,6 +2181,377 @@ class TestCombainMesh(unittest.TestCase):
             srv_de.stop()
             agh_srv.shutdown()
             agh_srv.server_close()
+            db_usa.close()
+            db_de.close()
+
+    def test_multi_engine_opera_custom_proxy_3tier_failover_transit_sni_and_xray_sync(self) -> None:
+        """
+        End-to-end verification of universal `🟣 Байпас` (`opera_auto` / `custom_proxy` / `mesh_peer` / `WG`),
+        `<state_dir>/warp/sni_bridge.json` contract, 3-Tier Watchdog Failover + 2-Probe Anti-Flap Switchback,
+        `transit_sni_domains` on cluster exit peers, server-side Xray `combain-bypass` (`127.0.0.1:14445`),
+        and `/u-json/<token>` split-tunnel exclusions (`2ip.ru`, `ifconfig.me`).
+        """
+        from scripts.py_helpers.warp_manager import check_wg_tunnel_health, reconcile_local_dns_routing
+        from scripts.py_helpers.xui_db_manager import ensure_schema
+
+        base_tmp = Path(self._tmp.name)
+        usa_dir = base_tmp / "multi_usa"
+        de_dir = base_tmp / "multi_de"
+        usa_dir.mkdir(parents=True, exist_ok=True)
+        de_dir.mkdir(parents=True, exist_ok=True)
+        usa_sni_conf = usa_dir / "sniproxy.conf"
+        de_sni_conf = de_dir / "sniproxy.conf"
+        usa_xui_db = usa_dir / "x-ui.db"
+
+        # Initialize empty 3x-ui SQLite DB on USA (explicit `.close()` for Windows file-lock safety)
+        xconn0 = sqlite3.connect(str(usa_xui_db))
+        try:
+            ensure_schema(xconn0)
+        finally:
+            xconn0.close()
+
+        (usa_dir / "state.env").write_text(
+            'SERVER_IP="80.66.75.131"  # inline comment test\n'
+            'BASE_DOMAIN="usa.example.net"\n'
+            'DNS_DOMAIN="dns.usa.example.net"\n'
+            'NGINX_INTERNAL_PP_PORT="8446"   # inline comment after quote\n'
+            'USERS_ADMIN_USER="admin"\n'
+            'USERS_ADMIN_PASS="UsaPass123!"\n',
+            encoding="utf-8",
+        )
+        (de_dir / "state.env").write_text(
+            'SERVER_IP="199.242.187.5"\n'
+            'BASE_DOMAIN="german.example.net"\n'
+            'DNS_DOMAIN="dns.german.example.net"\n',
+            encoding="utf-8",
+        )
+
+        proxy_health = {"ok": True, "ip": "77.111.246.38", "loc": "US"}
+        peer_health = {"10.99.0.2:443": True}
+        applied_opera_regions: list[str] = []
+
+        def _mock_opera_applier(_sdir: Path, reg: str) -> None:
+            applied_opera_regions.append(reg)
+
+        def _mock_proxy_prober(
+            upstream_type: str,
+            host: str,
+            port: int,
+            username: str = "",
+            password: str = "",
+            timeout_sec: float = 7.0,
+        ) -> tuple[bool, dict[str, str], str]:
+            if not proxy_health["ok"]:
+                return False, {}, f"{upstream_type}://{host}:{port} unreachable"
+            return True, {"ip": proxy_health["ip"], "loc": proxy_health["loc"]}, ""
+
+        def _mock_peer_tcp(ep: str) -> tuple[bool, str]:
+            if peer_health.get(ep, False):
+                return True, ""
+            return False, f"peer {ep} down"
+
+        db_usa = MeshDB(usa_dir / "mesh.db")
+        db_de = MeshDB(de_dir / "mesh.db")
+        srv_usa = MeshAPIServer(
+            db_usa,
+            "node-usa",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=usa_dir,
+            users_admin_path="adm-usa",
+            admin_username="admin",
+            admin_password="UsaPass123!",
+            admin_fail_delay_sec=0.0,
+            agh_api_base_url="",
+            sniproxy_conf_path=usa_sni_conf,
+            xui_db_path=usa_xui_db,
+            opera_applier=_mock_opera_applier,
+            proxy_trace_prober=_mock_proxy_prober,
+            peer_tcp_prober=_mock_peer_tcp,
+        )
+        srv_usa.start()
+        try:
+            db_usa.upsert_node(
+                node_id="node-usa",
+                name="USA",
+                role="exit",
+                country_code="US",
+                country_locked=1,
+                public_ip="80.66.75.131",
+                mesh_ip="10.99.0.1",
+                base_domain="usa.example.net",
+                dns_domain="dns.usa.example.net",
+                xhttp_path="xh-usa",
+                ws_path="ws-usa",
+            )
+            db_de.upsert_node(
+                node_id="node-de",
+                name="GERMAN",
+                role="exit",
+                country_code="DE",
+                country_locked=1,
+                public_ip="199.242.187.5",
+                mesh_ip="10.99.0.2",
+                base_domain="german.example.net",
+                dns_domain="dns.german.example.net",
+                xhttp_path="xh-de",
+                ws_path="ws-de",
+            )
+            db_usa.merge_delta(db_de.export_delta(0))
+            db_de.merge_delta(db_usa.export_delta(0))
+            user = db_usa.create_user(username="tester", access_code="p9k4-m2x7-v5n8")
+
+            usa_adm = f"http://127.0.0.1:{srv_usa.actual_port}/adm-usa"
+            st_l, hdr_l, raw_l = _http_request(
+                f"{usa_adm}/api/login",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"username": "admin", "password": "UsaPass123!"}).encode(),
+            )
+            self.assertEqual(st_l, 200)
+            cookie = hdr_l.get("Set-Cookie", "").split(";", 1)[0]
+            csrf = json.loads(raw_l)["csrf_token"]
+            hdrs = {"Content-Type": "application/json", "Cookie": cookie, "X-CSRF-Token": csrf}
+
+            # 1. Verify frozen `wg_local` overview fields (`recommended_opera_region == "AM"` on US node)
+            _, _, raw_ov0 = _http_request(f"{usa_adm}/api/overview", headers={"Cookie": cookie})
+            ov0 = json.loads(raw_ov0)
+            self.assertEqual(ov0["wg_local"]["recommended_opera_region"], "AM")
+            self.assertEqual(ov0["wg_local"]["failover_policy"], "cluster_then_direct")
+
+            # Enable `google_gemini` + `ip_checkers` in `wg` mode and un-disable `2ip.ru` to test `.ru` JSON sub exclusion!
+            _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(
+                    {
+                        "action": "toggle_domain",
+                        "group_id": "ip_checkers",
+                        "domain": "2ip.ru",
+                        "disabled": False,
+                    }
+                ).encode(),
+            )
+            st_m, _, raw_m = _http_request(
+                f"{usa_adm}/api/dns/rules",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(
+                    {
+                        "action": "set_local_modes",
+                        "auto_enable_bypass": True,
+                        "modes": {"google_gemini": "wg", "ip_checkers": "wg"},
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_m, 200)
+            wg_after_auto = json.loads(raw_m)["overview"]["wg_local"]
+            self.assertEqual(wg_after_auto["mode"], "opera_auto")
+            self.assertEqual(wg_after_auto["opera_region"], "AM")
+            self.assertEqual(wg_after_auto["exit_ip"], "77.111.246.38")
+            self.assertEqual(wg_after_auto["exit_country"], "US")
+            self.assertIn("AM", applied_opera_regions)
+
+            # Verify `<state_dir>/warp/sni_bridge.json` matches frozen Section 2.2 contract
+            bridge_path = usa_dir / "warp" / "sni_bridge.json"
+            self.assertTrue(bridge_path.is_file())
+            bridge_cfg = json.loads(bridge_path.read_text(encoding="utf-8"))
+            self.assertEqual(bridge_cfg["sni_listen_port"], 14444)
+            self.assertEqual(bridge_cfg["xray_socks_port"], 14445)
+            self.assertEqual(bridge_cfg["upstream_type"], "http_connect")
+            self.assertEqual(bridge_cfg["upstream_host"], "127.0.0.1")
+            self.assertEqual(bridge_cfg["upstream_port"], 14080)
+            self.assertIn("gemini.google.com", bridge_cfg["allowed_domains"])
+            self.assertIn("2ip.io", bridge_cfg["allowed_domains"])
+            self.assertIn(r"^gemini\.google\.com$ 127.0.0.1:14444", usa_sni_conf.read_text(encoding="utf-8"))
+
+            # 2. Verify Xray `x-ui.db` synced `combain-bypass` (`127.0.0.1:14445`) & `udp:443` QUIC block above it!
+            xconn1 = sqlite3.connect(str(usa_xui_db))
+            try:
+                raw_tpl = xconn1.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchone()[0]
+            finally:
+                xconn1.close()
+            xtpl = json.loads(raw_tpl)
+            self.assertEqual(xtpl["outbounds"][0]["tag"], "direct")
+            bypass_obs = [o for o in xtpl["outbounds"] if o.get("tag") == "combain-bypass"]
+            self.assertEqual(len(bypass_obs), 1)
+            self.assertEqual(bypass_obs[0]["protocol"], "socks")
+            self.assertEqual(bypass_obs[0]["settings"]["servers"][0]["port"], 14445)
+
+            xrules = xtpl["routing"]["rules"]
+            rule_tags = [r.get("ruleTag") for r in xrules if r.get("ruleTag")]
+            self.assertIn("combain_quic_block", rule_tags)
+            self.assertIn("combain_telemetry_block", rule_tags)
+            self.assertIn("combain_bypass_wg", rule_tags)
+            self.assertLess(rule_tags.index("combain_quic_block"), rule_tags.index("combain_bypass_wg"))
+            wg_rule = next(r for r in xrules if r.get("ruleTag") == "combain_bypass_wg")
+            self.assertEqual(wg_rule["network"], "tcp")
+            self.assertIn("domain:gemini.google.com", wg_rule["domain"])
+            # Active `ifconfig.me` in `ip_checkers` MUST NOT be blocked by `combain_telemetry_block`!
+            tel_rule = next(r for r in xrules if r.get("ruleTag") == "combain_telemetry_block")
+            self.assertNotIn("domain:ifconfig.me", tel_rule["domain"])
+
+            # 3. Verify `/u-json/<token>` excludes `2ip.ru` & `ifconfig.me` from client `direct` / `block`!
+            st_uj, _, raw_uj = _http_request(f"http://127.0.0.1:{srv_usa.actual_port}/u-json/{user['sub_token']}")
+            self.assertEqual(st_uj, 200)
+            uj_docs = json.loads(raw_uj)
+            usa_doc = next(d for d in uj_docs if "USA" in d["remarks"])
+            client_rules = usa_doc["routing"]["rules"]
+            block_domains = [
+                dom
+                for r in client_rules
+                if r.get("outboundTag") == "block" and isinstance(r.get("domain"), list)
+                for dom in r["domain"]
+            ]
+            self.assertNotIn("domain:ifconfig.me", block_domains)
+            proxy_rule_idx = next(
+                i
+                for i, r in enumerate(client_rules)
+                if r.get("outboundTag") == "proxy"
+                and isinstance(r.get("domain"), list)
+                and "domain:2ip.ru" in r["domain"]
+                and "domain:ifconfig.me" in r["domain"]
+            )
+            direct_ru_idx = next(
+                i
+                for i, r in enumerate(client_rules)
+                if r.get("outboundTag") == "direct"
+                and isinstance(r.get("domain"), list)
+                and any("regexp:" in d for d in r["domain"])
+            )
+            self.assertLess(proxy_rule_idx, direct_ru_idx)
+
+            # 4. Test `set_custom_proxy` SSRF rejection + secret masking!
+            for bad_url in (
+                "socks5://127.0.0.1:1080",
+                "socks5://10.99.0.2:1080",
+                "http://80.66.75.131:8080",
+                "ftp://89.187.169.42:21",
+            ):
+                st_bad, _, _ = _http_request(
+                    f"{usa_adm}/api/dns/wg-tunnel",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps({"action": "set_custom_proxy", "proxy_url": bad_url}).encode(),
+                )
+                self.assertEqual(st_bad, 400, f"Expected 400 for unsafe proxy URL {bad_url}")
+
+            proxy_health["ip"] = "89.187.169.42"
+            proxy_health["loc"] = "US"
+            st_cp, _, raw_cp = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(
+                    {
+                        "action": "set_custom_proxy",
+                        "proxy_url": "socks5://vipuser:TopSecretPass99!@89.187.169.42:1080",
+                    }
+                ).encode(),
+            )
+            self.assertEqual(st_cp, 200)
+            self.assertNotIn(b"TopSecretPass99!", raw_cp)
+            cp_body = json.loads(raw_cp)
+            self.assertEqual(cp_body["wg_local"]["mode"], "custom_proxy")
+            self.assertEqual(cp_body["wg_local"]["masked_proxy_url"], "socks5://***@89.187.169.42:1080")
+            self.assertTrue(cp_body["wg_local"]["has_custom_proxy"])
+            self.assertNotIn("TopSecretPass99!", json.dumps(db_usa.export_delta(0)))
+            bridge_cp = json.loads(bridge_path.read_text(encoding="utf-8"))
+            self.assertEqual(bridge_cp["upstream_type"], "socks5")
+            self.assertEqual(bridge_cp["upstream_password"], "TopSecretPass99!")
+            # Main sniproxy.conf still points to `127.0.0.1:14444` without changing!
+            self.assertIn(r"^gemini\.google\.com$ 127.0.0.1:14444", usa_sni_conf.read_text(encoding="utf-8"))
+
+            # 5. Test 3-Tier Watchdog Survivability Chain + 2-Probe Anti-Flap Switchback!
+            # Tier 1 fails -> Tier 2 (`failover_peer` -> `GERMAN` `10.99.0.2:443`) activates!
+            proxy_health["ok"] = False
+            peer_health["10.99.0.2:443"] = True
+            st_fb1, _, raw_fb1 = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps({"action": "check"}).encode(),
+            )
+            self.assertEqual(st_fb1, 200)
+            wg_fb1 = json.loads(raw_fb1)["wg_local"]
+            self.assertEqual(wg_fb1["mode"], "custom_proxy")
+            self.assertEqual(wg_fb1["status"], "failover_peer")
+            self.assertEqual(wg_fb1["failover_peer_name"], "GERMAN")
+            self.assertEqual(wg_fb1["exit_country"], "DE")
+            self.assertIn(r"^gemini\.google\.com$ 10.99.0.2:443", usa_sni_conf.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(bridge_path.read_text(encoding="utf-8"))["upstream_type"], "mesh_peer")
+
+            # Tier 2 peer ALSO goes down -> Tier 3 (`degraded` -> `*:443` Fail-Open) activates!
+            peer_health["10.99.0.2:443"] = False
+            st_fb2, _, raw_fb2 = _http_request(
+                f"{usa_adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps({"action": "check"}).encode(),
+            )
+            self.assertEqual(st_fb2, 200)
+            self.assertEqual(json.loads(raw_fb2)["wg_local"]["status"], "degraded")
+            self.assertIn(r"^gemini\.google\.com$ *:443", usa_sni_conf.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(bridge_path.read_text(encoding="utf-8"))["upstream_type"], "direct")
+
+            # Anti-Flap Switchback in background watchdog (`explicit_manual_check=False`):
+            # 1st healthy probe stays `degraded` (`transitioned == False`), 2nd consecutive probe restores `active`!
+            proxy_health["ok"] = True
+            wg_h1, trans1 = check_wg_tunnel_health(
+                usa_dir,
+                role="exit",
+                node_country="US",
+                db=db_usa,
+                local_node_id="node-usa",
+                explicit_manual_check=False,
+                proxy_prober=_mock_proxy_prober,
+                tcp_prober=_mock_peer_tcp,
+            )
+            self.assertFalse(trans1)
+            self.assertEqual(wg_h1["status"], "degraded")
+
+            wg_h2, trans2 = check_wg_tunnel_health(
+                usa_dir,
+                role="exit",
+                node_country="US",
+                db=db_usa,
+                local_node_id="node-usa",
+                explicit_manual_check=False,
+                proxy_prober=_mock_proxy_prober,
+                tcp_prober=_mock_peer_tcp,
+            )
+            self.assertTrue(trans2)
+            self.assertEqual(wg_h2["status"], "active")
+            reconcile_local_dns_routing(
+                db_usa,
+                usa_dir,
+                local_node_id="node-usa",
+                agh_api_base_url="",
+                sniproxy_conf_path=usa_sni_conf,
+                xui_db_path=usa_xui_db,
+            )
+            self.assertIn(r"^gemini\.google\.com$ 127.0.0.1:14444", usa_sni_conf.read_text(encoding="utf-8"))
+
+            # 6. Verify `transit_sni_domains` on `GERMAN`: even if `GERMAN` sets `google_gemini` locally to `"direct"`,
+            # `GERMAN` still accepts `gemini.google.com` in `sniproxy.conf` (`*:443`) WITHOUT rewriting local AdGuard DNS!
+            db_de.merge_delta(db_usa.export_delta(0))
+            db_de.set_node_dns_modes("node-de", {"google_gemini": "direct"})
+            comp_de = db_de.compile_effective_node_routing("node-de", wg_tunnel_active=False)
+            self.assertNotIn("gemini.google.com", comp_de["all_rewritten_domains"])
+            self.assertIn("gemini.google.com", comp_de["transit_sni_domains"])
+            self.assertIn("gemini.google.com", comp_de["proxy_domains"])
+            reconcile_local_dns_routing(
+                db_de,
+                de_dir,
+                local_node_id="node-de",
+                agh_api_base_url="",
+                sniproxy_conf_path=de_sni_conf,
+            )
+            self.assertIn(r"^gemini\.google\.com$ *:443", de_sni_conf.read_text(encoding="utf-8"))
+        finally:
+            srv_usa.stop()
             db_usa.close()
             db_de.close()
 

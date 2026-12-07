@@ -805,16 +805,18 @@ class MeshSyncEngine:
         try:
             from ..py_helpers.warp_manager import reconcile_local_dns_routing
 
+            xui_p = Path(self.xui_db_path) if self.xui_db_path else None
             reconcile_local_dns_routing(
                 self.db,
                 self.state_dir,
                 local_node_id=self.local_node_id,
+                xui_db_path=xui_p if (xui_p and xui_p.is_file()) else None,
             )
         except Exception:
             pass
 
     def _run_wg_watchdog_if_due(self) -> None:
-        """Every 45s probe local WG/WARP tunnel health and auto-trigger Fail-Open or recovery reconcile."""
+        """Every 45s run 3-Tier Bypass healthcheck (Primary -> Cluster Peer -> Direct Fail-Open + Anti-Flap Switchback)."""
         if self.state_dir is None:
             return
         now_mono = time.monotonic()
@@ -826,7 +828,15 @@ class MeshSyncEngine:
 
             ln = self.db.get_node(self.local_node_id) if self.local_node_id else None
             role = str((ln or {}).get("role") or "exit")
-            wg_st, transitioned = check_wg_tunnel_health(self.state_dir, role=role)
+            node_cc = str((ln or {}).get("country_code") or "")
+            wg_st, transitioned = check_wg_tunnel_health(
+                self.state_dir,
+                role=role,
+                node_country=node_cc,
+                db=self.db,
+                local_node_id=self.local_node_id,
+                explicit_manual_check=False,
+            )
             if self.local_node_id:
                 self.db.update_node_wg_telemetry(
                     self.local_node_id,
@@ -836,10 +846,12 @@ class MeshSyncEngine:
                     wg_exit_country=wg_st["exit_country"],
                 )
             if transitioned:
+                xui_p = Path(self.xui_db_path) if self.xui_db_path else None
                 reconcile_local_dns_routing(
                     self.db,
                     self.state_dir,
                     local_node_id=self.local_node_id,
+                    xui_db_path=xui_p if (xui_p and xui_p.is_file()) else None,
                 )
         except Exception:
             pass

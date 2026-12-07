@@ -305,6 +305,44 @@
     outline: none;
   }
   .wg-textarea:focus { border-color: var(--accent); }
+  .wg-sub-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    margin-bottom: 11px;
+  }
+  .wg-tip-box {
+    background: rgba(59,130,246,0.09);
+    border: 1px solid rgba(59,130,246,0.28);
+    border-radius: 9px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #cbd5e1;
+    margin-bottom: 10px;
+  }
+  .wg-failover-bar {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .star-pill {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 99px;
+    background: rgba(16,185,129,0.2);
+    color: #6ee7b7;
+  }
 
   /* Sticky Unsaved Changes & Jump Guard Bars */
   .dirty-bar {
@@ -808,69 +846,83 @@
     </div>
   </div>
 
-  <!-- Вкладка 3: Правила и маршруты DNS (3-позиционный тумблер + Байпас WG) -->
+  <!-- Вкладка 3: Правила и маршруты DNS (3-позиционный тумблер + мультипротокольный Байпас) -->
   <div id="rulesTabView" class="hidden">
     <!-- Предупреждение для транзитной ноды ru_relay -->
     <div id="rulesRelayNotice" class="quick-card hidden" style="border-color:var(--amber)">
       <div style="font-weight:700;font-size:14px;color:var(--amber)">Транзитный РФ-релей (ru_relay)</div>
       <div class="section-sub" style="margin-top:4px">
-        Выходные маршруты Smart DNS и WireGuard/WARP-туннели применяются на зарубежных exit-серверах. Нажмите на нужную зарубежную ноду в верхней панели (↗), чтобы настроить её тумблеры. Состав групп и доменов ниже общий для всего кластера — его можно редактировать с любого сервера.
+        Выходные маршруты Smart DNS / VPN и движки «Байпас» применяются на зарубежных exit-серверах. Нажмите на нужную зарубежную ноду в верхней панели (↗), чтобы настроить её тумблеры. Состав групп и доменов ниже общий для всего кластера — его можно редактировать с любого сервера.
       </div>
     </div>
 
-    <!-- Блок А: Карточка выходного туннеля «Байпас WG» текущего сервера -->
+    <!-- Блок А: Универсальная карточка маршрута «Байпас» (Opera / Нода кластера / WG & WARP / Свой Proxy) -->
     <div id="wgTunnelCard" class="quick-card">
       <div class="wg-head">
         <div>
           <div class="wg-title-row">
-            <span>🟣 Туннель «Байпас WG»</span>
+            <span>🟣 Маршрут «Байпас»</span>
             <span id="wgNodeNamePill" class="host-pill"></span>
             <span id="wgStatusBadge" class="badge b-muted">⚪ Выключен</span>
           </div>
           <div id="wgStatusMeta" class="section-sub" style="margin-top:4px">
-            Позволяет выводить отдельные группы доменов (например Google Gemini при проблемном RIPE GeoIP) через Cloudflare WARP или внешний WireGuard без влияния на остальные сервисы.
+            Выводит выбранные ниже группы «Байпас» (в Smart DNS и VPN) через чистый региональный IP Opera, соседнюю ноду кластера, WireGuard или свой Proxy без влияния на остальные сервисы.
           </div>
         </div>
         <div class="actions-row">
-          <button id="wgQuickWarpBtn" class="btn btn-sm btn-wg" type="button">⚡ Включить авто-WARP в 1 клик</button>
+          <button id="wgQuickWarpBtn" class="btn btn-sm btn-wg" type="button">⚡ Включить Байпас: Opera Америка (US)</button>
           <button id="wgCheckBtn" class="btn btn-sm hidden" type="button">🩺 Проверить выход</button>
-          <button id="wgConfigToggleBtn" class="btn btn-sm" type="button">⚙️ Источник WG / Каскад ▾</button>
+          <button id="wgConfigToggleBtn" class="btn btn-sm" type="button">⚙️ Движок Байпаса ▾</button>
           <button id="wgDisableBtn" class="btn btn-sm btn-danger hidden" type="button">Отключить</button>
         </div>
       </div>
 
       <!-- Подсказка, если хостер зарегистрировал IP как RU в RIPE и Cloudflare WARP тоже выдал пул (RU) -->
-      <div id="wgWarpRuBanner" class="dirty-bar hidden" style="margin:10px 18px 0;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.10)">
+      <div id="wgWarpRuBanner" class="dirty-bar hidden" style="margin:10px 0 0;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.10)">
         <div id="wgWarpRuText" class="section-sub" style="color:#fde68a"></div>
         <div id="wgWarpRuActions" class="actions-row"></div>
       </div>
 
-      <!-- Раскрывающийся отсек выбора источника WG (Авто-WARP, Нода кластера wg-mesh0 или Свой .conf) -->
+      <!-- Раскрывающийся отсек выбора из 4 движков Байпаса + Авто-страховка -->
       <div id="wgConfigDrawer" class="wg-drawer hidden">
         <div class="wg-src-tabs">
-          <button id="wgTabWarpBtn" class="btn btn-sm btn-accent" type="button">☁️ Авто Cloudflare WARP</button>
-          <button id="wgTabPeerBtn" class="btn btn-sm" type="button">🔗 Через ноду кластера (wg-mesh0)</button>
-          <button id="wgTabCustomBtn" class="btn btn-sm" type="button">📄 Свой WireGuard .conf</button>
+          <button id="wgTabOperaBtn" class="btn btn-sm btn-accent" type="button">
+            <span>🎭 Opera Регион</span>
+            <span class="star-pill">★ Реком.</span>
+          </button>
+          <button id="wgTabPeerBtn" class="btn btn-sm" type="button">🔗 Нода кластера</button>
+          <button id="wgTabWgGroupBtn" class="btn btn-sm" type="button">🛡️ WireGuard / WARP</button>
+          <button id="wgTabProxyBtn" class="btn btn-sm" type="button">🔌 Свой Proxy</button>
         </div>
 
-        <!-- Вкладка 1: Cloudflare WARP -->
-        <div id="wgPaneWarp">
+        <!-- Вкладка 1: Opera Регион (AM / EU / AS) -->
+        <div id="wgPaneOpera">
           <div class="section-sub" style="margin-bottom:10px">
-            Сервер автоматически зарегистрирует бесплатный профиль Cloudflare WARP и поднимет изолированный сетевой неймспейс <span class="mono-url">combain-warp</span> (MTU 1280). Учтите: Cloudflare выдаёт страну выхода по RIPE-стране IP самого VPS.
+            Бесплатный региональный IPv4 без регистрации аккаунта. Полностью игнорирует ошибочный RIPE GeoIP хостера — работает и для <b>Google Gemini / AI Studio</b>, и для IPv4-сайтов (<span class="mono-url">2ip.io</span>) как в Smart DNS, так и в VPN.
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:680px">
-            <div style="flex:1;min-width:240px">
-              <span class="mini-label">Ключ лицензии WARP+ (необязательно — оставьте пустым для бесплатного WARP)</span>
-              <input id="wgWarpLicenseInput" type="text" spellcheck="false" placeholder="напр. xxxxxxxx-xxxxxxxx-xxxxxxxx">
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+            <div id="wgOperaRegionSeg" class="route-seg">
+              <button class="route-seg-btn active-wg" data-region="AM" type="button">
+                <span class="cc-tag">AM</span>
+                <span>Америка (США)</span>
+              </button>
+              <button class="route-seg-btn" data-region="EU" type="button">
+                <span class="cc-tag">EU</span>
+                <span>Европа (NL / ЕС)</span>
+              </button>
+              <button class="route-seg-btn" data-region="AS" type="button">
+                <span class="cc-tag">AS</span>
+                <span>Азия (SG)</span>
+              </button>
             </div>
-            <button id="wgApplyWarpBtn" class="btn btn-wg" type="button">⚡ Подключить Cloudflare WARP</button>
+            <button id="wgApplyOperaBtn" class="btn btn-wg" type="button">⚡ Включить Opera Байпас</button>
           </div>
         </div>
 
         <!-- Вкладка 2: Выход через соседнюю зарубежную ноду кластера (поверх wg-mesh0) -->
         <div id="wgPanePeer" class="hidden">
           <div class="section-sub" style="margin-bottom:10px">
-            Отправляет группы с тумблером <b>«Байпас WG»</b> по зашифрованному туннелю кластера <span class="mono-url">wg-mesh0</span> через выбранный зарубежный сервер Combain с чистым GeoIP (остальные группы «Прокси-адрес» остаются на родном IP этого сервера).
+            Отправляет группы с тумблером <b>«Байпас»</b> по зашифрованному внутреннему туннелю кластера <span class="mono-url">wg-mesh0</span> через выбранный зарубежный сервер Combain с чистым GeoIP (остальные группы «Прокси-адрес» остаются на родном IP этого сервера).
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:620px">
             <div style="flex:1;min-width:240px">
@@ -881,26 +933,80 @@
           </div>
         </div>
 
-        <!-- Вкладка 2: Свой WireGuard .conf -->
-        <div id="wgPaneCustom" class="hidden">
+        <!-- Вкладка 3: WireGuard / WARP (2 внутренних подрежима: Свой .conf и Авто WARP) -->
+        <div id="wgPaneWgGroup" class="hidden">
+          <div class="wg-sub-tabs">
+            <button id="wgSubTabCustomBtn" class="chip active" type="button">📄 Свой WireGuard .conf</button>
+            <button id="wgSubTabWarpBtn" class="chip" type="button">☁️ Авто Cloudflare WARP</button>
+          </div>
+
+          <!-- Подрежим 3А: Свой WireGuard .conf -->
+          <div id="wgPaneCustom">
+            <div class="wg-tip-box">
+              💡 <b>Подсказка для локации США:</b> бесплатный бессрочный WireGuard-конфиг США без лимита трафика скачивается за 1 минуту в аккаунте ProtonVPN (<span class="mono-url">Downloads → WireGuard configuration → Free → US-FREE</span>).
+            </div>
+            <div class="section-sub" style="margin-bottom:8px">
+              Поднимает изолированный ядерный интерфейс в <span class="mono-url">netns combain-warp</span> (MTU 1280). Директивы <span class="mono-url">PreUp/PostUp</span> вырезаются в целях безопасности; приватный ключ хранится только на сервере.
+            </div>
+            <div id="wgSavedConfHint" class="badge b-ok hidden" style="margin-bottom:8px"></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+              <span class="mini-label" style="margin-bottom:0">Содержимое файла WireGuard (.conf)</span>
+              <label class="btn btn-sm" style="cursor:pointer">
+                <span>📂 Загрузить из файла .conf</span>
+                <input id="wgConfFileInput" class="hidden" type="file" accept=".conf,.txt">
+              </label>
+            </div>
+            <textarea id="wgCustomConfTextarea" class="wg-textarea" rows="7" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.x.x.x/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 185.x.x.x:51820"></textarea>
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <button id="wgApplyCustomBtn" class="btn btn-accent" type="button">💾 Сохранить конфиг и поднять WG</button>
+            </div>
+          </div>
+
+          <!-- Подрежим 3Б: Авто Cloudflare WARP -->
+          <div id="wgPaneWarp" class="hidden">
+            <div class="section-sub" style="margin-bottom:10px">
+              Автоматически регистрирует профиль Cloudflare WARP в <span class="mono-url">netns combain-warp</span> (MTU 1280). Учтите: Cloudflare назначает страну выходного IP по RIPE-стране самого VPS (при ошибочном RU в RIPE используйте <b>Opera Регион</b> или <b>Свой WG .conf</b>).
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:680px">
+              <div style="flex:1;min-width:240px">
+                <span class="mini-label">Ключ лицензии WARP+ (необязательно — оставьте пустым для бесплатного WARP)</span>
+                <input id="wgWarpLicenseInput" type="text" spellcheck="false" placeholder="напр. xxxxxxxx-xxxxxxxx-xxxxxxxx">
+              </div>
+              <button id="wgApplyWarpBtn" class="btn btn-wg" type="button">⚡ Подключить Cloudflare WARP</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Вкладка 4: Свой Proxy (SOCKS5 / HTTP CONNECT) -->
+        <div id="wgPaneProxy" class="hidden">
           <div class="section-sub" style="margin-bottom:8px">
-            Вставьте стандартный клиентский конфиг WireGuard (<span class="mono-url">[Interface]</span> и <span class="mono-url">[Peer]</span>) от любого внешнего VPS или провайдера. Директивы <span class="mono-url">PreUp/PostUp</span> игнорируются в целях безопасности; приватный ключ хранится только на сервере.
+            Подключите любой собственный или резидентский прокси нужной страны/города (<span class="mono-url">socks5://</span> или <span class="mono-url">http://</span>). Локальный мост пропускает строго домены выбранных групп «Байпас», сохраняя сквозное TLS-шифрование.
           </div>
-          <div id="wgSavedConfHint" class="badge b-ok hidden" style="margin-bottom:8px"></div>
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
-            <span class="mini-label" style="margin-bottom:0">Содержимое файла WireGuard (.conf)</span>
-            <label class="btn btn-sm" style="cursor:pointer">
-              <span>📂 Загрузить из файла .conf</span>
-              <input id="wgConfFileInput" class="hidden" type="file" accept=".conf,.txt">
-            </label>
-          </div>
-          <textarea id="wgCustomConfTextarea" class="wg-textarea" rows="7" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.x.x.x/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 185.x.x.x:51820"></textarea>
-          <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
-            <button id="wgApplyCustomBtn" class="btn btn-accent" type="button">💾 Сохранить конфиг и поднять WG</button>
+          <div id="wgSavedProxyHint" class="badge b-ok hidden" style="margin-bottom:8px"></div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:720px">
+            <div style="flex:1;min-width:260px">
+              <span class="mini-label">Адрес прокси (SOCKS5 или HTTP CONNECT с авторизацией или без)</span>
+              <input id="wgCustomProxyInput" type="text" spellcheck="false" placeholder="socks5://user:pass@198.51.100.10:1080 или http://user:pass@ip:port">
+            </div>
+            <button id="wgApplyProxyBtn" class="btn btn-accent" type="button">💾 Сохранить и подключить Proxy</button>
           </div>
         </div>
 
         <div id="wgActionErr" class="err-msg" style="min-height:0"></div>
+
+        <!-- Настройка автоматической цепочки выживаемости (Failover Policy) -->
+        <div class="wg-failover-bar">
+          <div>
+            <div style="font-weight:600;font-size:12.5px">🛡️ Страховка выживаемости при сбое активного движка</div>
+            <div class="section-sub">Watchdog проверяет маршрут каждые 45 сек и сам возвращает основной выход после восстановления.</div>
+          </div>
+          <div style="min-width:270px">
+            <select id="wgFailoverPolicySelect" class="input-compact">
+              <option value="cluster_then_direct">Умный авто-резерв: Чистая нода кластера → Прямой выход</option>
+              <option value="direct_only">Только прямой выход с этого сервера (Fail-Open)</option>
+            </select>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -908,11 +1014,11 @@
     <div id="rulesDirtyBar" class="dirty-bar hidden">
       <div>
         <div id="rulesDirtyTitle" style="font-weight:700;font-size:13.5px">Есть несохранённые переключения маршрутов</div>
-        <div id="rulesDirtySub" class="section-sub">Нажмите «Применить», чтобы атомарно обновить правила AdGuard Home и SNIProxy без обрыва соединений.</div>
+        <div id="rulesDirtySub" class="section-sub">Нажмите «Применить», чтобы атомарно обновить правила AdGuard Home, SNIProxy и Xray без обрыва соединений.</div>
       </div>
       <div class="actions-row">
         <button id="rulesDiscardModesBtn" class="btn btn-sm" type="button">Отменить</button>
-        <button id="rulesSaveWithWarpBtn" class="btn btn-sm btn-wg hidden" type="button">⚡ Включить авто-WARP и применить</button>
+        <button id="rulesSaveWithWarpBtn" class="btn btn-sm btn-wg hidden" type="button">⚡ Включить Байпас Opera и применить</button>
         <button id="rulesSaveModesBtn" class="btn btn-sm btn-primary" type="button">🚀 Сохранить и применить</button>
       </div>
     </div>
@@ -922,11 +1028,11 @@
       <div class="section-head">
         <div>
           <div class="section-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span>Маршруты обхода Smart DNS по направлениям</span>
+            <span>Маршруты обхода Smart DNS и VPN по направлениям</span>
             <span id="rulesLocalServerBadge" class="badge b-cdn"></span>
           </div>
           <div class="section-sub">
-            Список групп и доменов единый для всего кластера, а положение тумблеров (<b>Без прокси</b> / <b>Прокси-адрес</b> / <b>Байпас WG</b>) настраивается индивидуально для каждого сервера.
+            Список групп и доменов единый для всего кластера, а положение тумблеров (<b>Без прокси</b> / <b>Прокси-адрес</b> / <b>Байпас</b>) индивидуально для каждого сервера и работает синхронно в Smart DNS, VLESS и AmneziaWG.
           </div>
         </div>
         <div class="actions-row" style="align-items:center">
@@ -958,7 +1064,7 @@
             <div id="newGroupModeSeg" class="route-seg">
               <button class="route-seg-btn" data-mode="direct" type="button"><span class="seg-dot d-direct"></span><span>Без прокси</span></button>
               <button class="route-seg-btn active-proxy" data-mode="proxy" type="button"><span class="seg-dot d-proxy"></span><span>Прокси-адрес</span></button>
-              <button class="route-seg-btn" data-mode="wg" type="button"><span class="seg-dot d-wg"></span><span>Байпас WG</span></button>
+              <button class="route-seg-btn" data-mode="wg" type="button"><span class="seg-dot d-wg"></span><span>Байпас</span></button>
             </div>
           </div>
         </div>
@@ -983,7 +1089,7 @@
           <button class="chip active" data-filter="all" type="button">Все</button>
           <button class="chip" data-filter="direct" type="button">⚪ Без прокси</button>
           <button class="chip" data-filter="proxy" type="button">🔵 Прокси-адрес</button>
-          <button class="chip" data-filter="wg" type="button">🟣 Байпас WG</button>
+          <button class="chip" data-filter="wg" type="button">🟣 Байпас</button>
         </div>
       </div>
 
@@ -1012,7 +1118,7 @@
   var selectedDays = 0;
   var toastTimer = null;
 
-  // Вкладка и состояние маршрутов Smart DNS / Байпас WG
+  // Вкладка и состояние маршрутов Smart DNS / мультипротокольного Байпаса
   var currentTab = "users";
   var wgLocal = {
     supported: true,
@@ -1021,10 +1127,18 @@
     status: "off",
     exit_ip: "",
     exit_country: "",
+    opera_region: "",
+    recommended_opera_region: "",
     warp_plus: false,
     endpoint: "",
-    last_error: "",
-    has_custom_conf: false
+    peer_node_id: "",
+    peer_name: "",
+    masked_proxy_url: "",
+    has_custom_proxy: false,
+    has_custom_conf: false,
+    failover_policy: "cluster_then_direct",
+    failover_peer_name: "",
+    last_error: ""
   };
   var dnsRules = { local_node_id: "", groups: [] };
   var pendingLocalModes = {};
@@ -1038,7 +1152,10 @@
   var activeRulesFilter = "all";
   var newGroupInitialMode = "proxy";
   var wgConfigDrawerOpen = false;
-  var wgActiveSourceTab = "warp";
+  var wgActiveSourceTab = "opera";
+  var wgActiveWgSubTab = "custom";
+  var selectedOperaRegion = "";
+  var userTouchedOperaRegion = false;
   var pendingJumpTargetNode = null;
   var draftAddDomainInputs = {};
 
@@ -1172,13 +1289,17 @@
       pill.appendChild(el("span", "", label));
 
       if (n.wg_status === "active") {
-        var wgTag = el("span", "wg-dot-pill", "WG");
-        wgTag.title = "Туннель «Байпас WG» активен" +
+        var wgTag = el("span", "wg-dot-pill", "Байпас");
+        wgTag.title = "Маршрут «Байпас» активен" +
           (n.wg_exit_ip ? " • IP: " + n.wg_exit_ip + (n.wg_exit_country ? " (" + n.wg_exit_country + ")" : "") : "");
         pill.appendChild(wgTag);
+      } else if (n.wg_status === "failover_peer") {
+        var wgFailover = el("span", "badge b-warn", "Резерв");
+        wgFailover.title = "Основной движок Байпаса недоступен — активен авто-резерв через соседнюю ноду кластера";
+        pill.appendChild(wgFailover);
       } else if (n.wg_status === "degraded" || n.wg_status === "error") {
-        var wgWarn = el("span", "badge b-warn", "WG!");
-        wgWarn.title = "Сбой WG на ноде — работает прямой выход (Fail-Open)";
+        var wgWarn = el("span", "badge b-warn", "Байпас!");
+        wgWarn.title = "Сбой Байпаса на ноде — работает прямой выход (Fail-Open)";
         pill.appendChild(wgWarn);
       }
 
@@ -1437,9 +1558,11 @@
       var metaRow = el("div", "note-sub");
       var wgNote = "";
       if (n.wg_status === "active") {
-        wgNote = " • WG: " + (n.wg_exit_ip || "активен") + (n.wg_exit_country ? " (" + n.wg_exit_country + ")" : "");
+        wgNote = " • Байпас: " + (n.wg_exit_ip || "активен") + (n.wg_exit_country ? " (" + n.wg_exit_country + ")" : "");
+      } else if (n.wg_status === "failover_peer") {
+        wgNote = " • Байпас: резерв";
       } else if (n.wg_status === "degraded") {
-        wgNote = " • WG: fail-open";
+        wgNote = " • Байпас: fail-open";
       }
       metaRow.textContent = (n.dns_domain || n.base_domain || n.public_ip || n.node_id) +
         (n.is_local ? " • [этот сервер]" : "") +
@@ -1727,11 +1850,22 @@
         status: "off",
         exit_ip: "",
         exit_country: "",
+        opera_region: "",
+        recommended_opera_region: "",
         warp_plus: false,
         endpoint: "",
-        last_error: "",
-        has_custom_conf: false
+        peer_node_id: "",
+        peer_name: "",
+        masked_proxy_url: "",
+        has_custom_proxy: false,
+        has_custom_conf: false,
+        failover_policy: "cluster_then_direct",
+        failover_peer_name: "",
+        last_error: ""
       }, b.wg_local);
+      if (!userTouchedOperaRegion) {
+        selectedOperaRegion = normalizeOperaRegion(wgLocal.opera_region || wgLocal.recommended_opera_region || "");
+      }
     }
     if (b.dns_rules) {
       dnsRules = {
@@ -1926,7 +2060,7 @@
   });
 
   // =========================================================================
-  // Tab 3: DNS Routing Rules (3-Position Switch + WG Bypass + SSO Guard)
+  // Tab 3: DNS Routing Rules (3-Position Switch + Multi-Engine Bypass + SSO)
   // =========================================================================
 
   function normalizeRouteMode(m) {
@@ -1937,8 +2071,45 @@
   function formatModeShort(m) {
     var mode = normalizeRouteMode(m);
     if (mode === "direct") return "⚪ Без прокси";
-    if (mode === "wg") return "🟣 Байпас WG";
+    if (mode === "wg") return "🟣 Байпас";
     return "🔵 Прокси";
+  }
+
+  function normalizeOperaRegion(raw) {
+    var r = String(raw || "").trim().toUpperCase();
+    if (r === "AM" || r === "EU" || r === "AS") return r;
+    var localNode = findLocalNode();
+    var cc = String((localNode && localNode.country_code) || "").trim().toUpperCase();
+    if (cc === "US" || cc === "CA" || cc === "MX" || cc === "BR" || cc === "AR") return "AM";
+    if (cc === "JP" || cc === "SG" || cc === "HK" || cc === "KR" || cc === "IN" || cc === "KZ") return "AS";
+    return "EU";
+  }
+
+  function getRecommendedOperaRegion() {
+    if (wgLocal && wgLocal.recommended_opera_region) {
+      return normalizeOperaRegion(wgLocal.recommended_opera_region);
+    }
+    return normalizeOperaRegion("");
+  }
+
+  function formatOperaRegionTitle(reg) {
+    var r = normalizeOperaRegion(reg);
+    if (r === "AM") return "Америка (US)";
+    if (r === "AS") return "Азия (AS)";
+    return "Европа (EU)";
+  }
+
+  function describeBypassModeTitle(mode) {
+    if (mode === "opera_auto") {
+      return "Opera Регион • " + formatOperaRegionTitle((wgLocal && wgLocal.opera_region) || selectedOperaRegion || getRecommendedOperaRegion());
+    }
+    if (mode === "mesh_peer") {
+      return "Каскад → " + ((wgLocal && wgLocal.peer_name) || "Нода кластера");
+    }
+    if (mode === "custom_wg") return "Свой WireGuard";
+    if (mode === "warp_auto") return (wgLocal && wgLocal.warp_plus) ? "Cloudflare WARP+" : "Cloudflare WARP";
+    if (mode === "custom_proxy") return "Свой Proxy";
+    return "Выключен";
   }
 
   function getGroupEffectiveMode(g) {
@@ -1999,13 +2170,16 @@
   function buildRouteSegmentedControl(activeMode, onSelect) {
     var cur = normalizeRouteMode(activeMode);
     var wrap = el("div", "route-seg");
+    var curEngineHint = (wgLocal && wgLocal.mode && wgLocal.mode !== "off")
+      ? (" (сейчас: " + describeBypassModeTitle(wgLocal.mode) + ")")
+      : " (Opera / Нода кластера / WireGuard / Свой Proxy)";
     var defs = [
       {
         mode: "direct",
         label: "Без прокси",
         dotClass: "seg-dot d-direct",
         activeClass: "active-direct",
-        tip: "DNS отдаёт реальный IP сайта без подмены. Трафик идёт напрямую мимо сервера"
+        tip: "DNS отдаёт реальный IP сайта без подмены. В Smart DNS трафик идёт напрямую мимо сервера"
       },
       {
         mode: "proxy",
@@ -2016,10 +2190,10 @@
       },
       {
         mode: "wg",
-        label: "Байпас WG",
+        label: "Байпас",
         dotClass: "seg-dot d-wg",
         activeClass: "active-wg",
-        tip: "Smart DNS ведёт на этот сервер, а сервер выводит трафик группы через WireGuard / Cloudflare WARP"
+        tip: "Вывод трафика группы (в Smart DNS и VPN) через активный маршрут «Байпас» этого сервера" + curEngineHint
       }
     ];
     defs.forEach(function(def) {
@@ -2054,50 +2228,85 @@
 
     var st = (wgLocal && wgLocal.status) || "off";
     var mode = (wgLocal && wgLocal.mode) || "off";
+    var recReg = getRecommendedOperaRegion();
+    if (!selectedOperaRegion) selectedOperaRegion = normalizeOperaRegion((wgLocal && wgLocal.opera_region) || recReg);
+
     var hasWgGroups = anyGroupHasEffectiveMode("wg");
     var badgeEl = document.getElementById("wgStatusBadge");
     var metaEl = document.getElementById("wgStatusMeta");
+    var failoverPol = (wgLocal && wgLocal.failover_policy === "direct_only") ? "direct_only" : "cluster_then_direct";
+    var failoverShort = failoverPol === "direct_only"
+      ? "Страховка: Прямой выход"
+      : "Страховка: Авто-резерв (Нода кластера → Прямой)";
 
+    var srcTitle = describeBypassModeTitle(mode);
     if (st === "active" && mode !== "off") {
-      var srcTitle = mode === "custom_wg"
-        ? "Свой WireGuard"
-        : (mode === "mesh_peer"
-          ? ("Каскад wg-mesh0 → " + (wgLocal.peer_name || "Нода кластера"))
-          : (wgLocal.warp_plus ? "Cloudflare WARP+" : "Cloudflare WARP"));
       badgeEl.className = "badge b-ok";
       badgeEl.textContent = "🟢 Активен • " + srcTitle;
       var ipPart = wgLocal.exit_ip
         ? ("Выходной IP: " + wgLocal.exit_ip + (wgLocal.exit_country ? " (" + wgLocal.exit_country + ")" : ""))
-        : "Туннель активен";
-      var epPart = wgLocal.endpoint ? (" • Endpoint: " + wgLocal.endpoint) : "";
-      metaEl.textContent = ipPart + epPart + " • Группы в режиме «Байпас WG» выводятся через этот маршрут.";
+        : "Маршрут активен";
+      var epPart = "";
+      if (mode === "custom_proxy" && wgLocal.masked_proxy_url) {
+        epPart = " • Прокси: " + wgLocal.masked_proxy_url;
+      } else if (mode === "custom_wg" && wgLocal.endpoint) {
+        epPart = " • Endpoint: " + wgLocal.endpoint;
+      }
+      metaEl.textContent = ipPart + epPart + " • " + failoverShort + " • Работает для Smart DNS и VPN.";
+    } else if (st === "failover_peer") {
+      var fPeer = (wgLocal && wgLocal.failover_peer_name) || "Нода кластера";
+      badgeEl.className = "badge b-warn";
+      badgeEl.textContent = "🟡 На резерве • Каскад → " + fPeer;
+      metaEl.textContent = "Основной движок (" + srcTitle + ") временно недоступен — трафик групп «Байпас» автоматически застрахован через ноду «" +
+        fPeer + "» без потери обхода. Сервер сам вернёт основной маршрут после восстановления." +
+        (wgLocal.last_error ? (" (" + wgLocal.last_error + ")") : "");
     } else if (st === "degraded") {
       badgeEl.className = "badge b-warn";
-      badgeEl.textContent = "🟠 Сбой туннеля (Fail-Open)";
-      metaEl.textContent = "Рукопожатие WG временно потеряно — трафик групп «Байпас WG» автоматически пущен напрямую с родного IP ноды без обрыва связи." +
+      badgeEl.textContent = "🟠 Прямой выход Fail-Open";
+      metaEl.textContent = "Основной движок (" + srcTitle + ") временно недоступен — трафик групп «Байпас» идёт напрямую с родного IP ноды без обрыва связи." +
         (wgLocal.last_error ? (" (" + wgLocal.last_error + ")") : "");
     } else if (st === "error") {
       badgeEl.className = "badge b-err";
-      badgeEl.textContent = "🔴 Ошибка туннеля";
-      metaEl.textContent = wgLocal.last_error || "Не удалось поднять интерфейс wg-warp. Проверьте параметры или переподключите WARP.";
+      badgeEl.textContent = "🔴 Ошибка движка Байпаса";
+      metaEl.textContent = wgLocal.last_error || "Не удалось запустить выбранный движок Байпаса. Проверьте настройки или включите Opera Регион в 1 клик.";
     } else if (hasWgGroups) {
       badgeEl.className = "badge b-warn";
-      badgeEl.textContent = "⚠️ Выключен (выбраны группы «Байпас WG»)";
-      metaEl.textContent = "Чтобы группы с фиолетовым тумблером «Байпас WG» пошли через туннель, включите авто-WARP в 1 клик или загрузите свой WireGuard .conf.";
+      badgeEl.textContent = "⚠️ Выключен (выбраны группы «Байпас»)";
+      metaEl.textContent = "Чтобы группы с фиолетовым тумблером «Байпас» пошли через чистый регион, включите Opera Байпас в 1 клик или выберите другой движок.";
     } else {
       badgeEl.className = "badge b-muted";
       badgeEl.textContent = "⚪ Выключен";
-      metaEl.textContent = "Позволяет выводить отдельные группы доменов (например Google Gemini при проблемном RIPE GeoIP) через Cloudflare WARP или внешний WireGuard без влияния на остальные сервисы.";
+      metaEl.textContent = "Выводит выбранные ниже группы «Байпас» (в Smart DNS и VPN) через чистый региональный IP Opera, соседнюю ноду кластера, WireGuard или свой Proxy.";
     }
 
     var isOff = mode === "off" || st === "off";
-    document.getElementById("wgQuickWarpBtn").classList.toggle("hidden", !(isOff || st === "error"));
-    document.getElementById("wgCheckBtn").classList.toggle("hidden", mode === "off");
+    var quickBtn = document.getElementById("wgQuickWarpBtn");
+    quickBtn.textContent = "⚡ Включить Байпас: Opera " + formatOperaRegionTitle(recReg);
+    quickBtn.classList.toggle("hidden", !(isOff || st === "error"));
+
+    var checkBtn = document.getElementById("wgCheckBtn");
+    checkBtn.classList.toggle("hidden", mode === "off");
+    checkBtn.textContent = (st === "failover_peer" || st === "degraded")
+      ? "🔄 Проверить основной"
+      : "🩺 Проверить выход";
+
     document.getElementById("wgDisableBtn").classList.toggle("hidden", mode === "off");
     if (!confirmingDisableWg) {
       document.getElementById("wgDisableBtn").textContent = "Отключить";
     }
 
+    // Opera region segmented buttons state
+    var operaSeg = document.getElementById("wgOperaRegionSeg");
+    Array.prototype.forEach.call(operaSeg.querySelectorAll(".route-seg-btn"), function(b) {
+      var r = b.getAttribute("data-region");
+      b.classList.toggle("active-wg", r === selectedOperaRegion);
+    });
+    document.getElementById("wgApplyOperaBtn").textContent =
+      (mode === "opera_auto" && st === "active" && wgLocal.opera_region === selectedOperaRegion)
+        ? ("✓ Активен Opera " + formatOperaRegionTitle(selectedOperaRegion) + " (обновить)")
+        : ("⚡ Включить Opera " + formatOperaRegionTitle(selectedOperaRegion));
+
+    // Saved WG .conf & Saved Custom Proxy hints
     var savedHint = document.getElementById("wgSavedConfHint");
     if (wgLocal && wgLocal.has_custom_conf) {
       savedHint.textContent = "🔒 На сервере сохранён пользовательский WG-конфиг" +
@@ -2106,6 +2315,17 @@
     } else {
       savedHint.classList.add("hidden");
     }
+
+    var savedProxyHint = document.getElementById("wgSavedProxyHint");
+    if (wgLocal && wgLocal.has_custom_proxy) {
+      savedProxyHint.textContent = "🔒 На сервере сохранён прокси: " + (wgLocal.masked_proxy_url || "настроен");
+      savedProxyHint.classList.remove("hidden");
+    } else {
+      savedProxyHint.classList.add("hidden");
+    }
+
+    // Failover policy select
+    document.getElementById("wgFailoverPolicySelect").value = failoverPol;
 
     // Populate foreign exit peers for `mesh_peer` selector & RIPE-RU WARP warning banner
     var peerCandidates = (allNodes || []).filter(function(n) {
@@ -2135,19 +2355,32 @@
     var ruActs = document.getElementById("wgWarpRuActions");
     ruActs.replaceChildren();
     if (st === "active" && mode === "warp_auto" && String(wgLocal.exit_country || "").toUpperCase() === "RU") {
-      ruText.textContent = "⚠️ Хостер зарегистрировал IP этого сервера в RIPE как RU, поэтому бесплатный Cloudflare WARP выдал российский пул (" +
-        (wgLocal.exit_ip || "104.28.x.x") + " RU) — для Google Gemini регион останется RU. Переключите выход на зарубежную ноду кластера или свой WG .conf:";
+      ruText.textContent = "⚠️ Хостер зарегистрировал IP этого сервера в RIPE как RU, поэтому Cloudflare WARP выдал российский пул (" +
+        (wgLocal.exit_ip || "104.28.x.x") + " RU) — для Google Gemini регион останется RU. Переключите выход в 1 клик на чистый региональный IP Opera:";
+
+      var btnSwitchOpera = el("button", "btn btn-sm btn-wg", "⚡ Переключить на Opera " + formatOperaRegionTitle(recReg));
+      btnSwitchOpera.type = "button";
+      btnSwitchOpera.addEventListener("click", function(ev) {
+        wgTunnelAction(
+          { action: "enable_opera", region: recReg },
+          ev.currentTarget,
+          "⏳ Запуск Opera…",
+          "✓ Байпас переключён на Opera " + formatOperaRegionTitle(recReg) + "!"
+        );
+      });
+      ruActs.appendChild(btnSwitchOpera);
+
       var cleanPeer = peerCandidates.find(function(p) { return String(p.country_code || "").toUpperCase() !== "RU"; }) || peerCandidates[0];
       if (cleanPeer) {
         var pLabel = (cleanPeer.country_code ? ("[" + cleanPeer.country_code + "] ") : "") + (cleanPeer.name || cleanPeer.node_id);
-        var btnSwitchPeer = el("button", "btn btn-sm btn-accent", "🔗 Вывести через " + pLabel);
+        var btnSwitchPeer = el("button", "btn btn-sm btn-accent", "🔗 Каскад через " + pLabel);
         btnSwitchPeer.type = "button";
         btnSwitchPeer.addEventListener("click", function(ev) {
           wgTunnelAction(
             { action: "set_mesh_peer", peer_node_id: cleanPeer.node_id },
             ev.currentTarget,
             "⏳ Переключение…",
-            "✓ Байпас WG переключён на ноду " + pLabel + "!"
+            "✓ Байпас переключён на ноду " + pLabel + "!"
           );
         });
         ruActs.appendChild(btnSwitchPeer);
@@ -2156,7 +2389,8 @@
       btnOpenCustom.type = "button";
       btnOpenCustom.addEventListener("click", function() {
         wgConfigDrawerOpen = true;
-        wgActiveSourceTab = "custom";
+        wgActiveSourceTab = "wg";
+        wgActiveWgSubTab = "custom";
         renderWgCard();
       });
       ruActs.appendChild(btnOpenCustom);
@@ -2167,15 +2401,23 @@
 
     document.getElementById("wgConfigDrawer").classList.toggle("hidden", !wgConfigDrawerOpen);
     document.getElementById("wgConfigToggleBtn").textContent = wgConfigDrawerOpen
-      ? "⚙️ Скрыть настройки WG ▴"
-      : "⚙️ Источник WG / Каскад ▾";
+      ? "⚙️ Скрыть движки ▴"
+      : "⚙️ Движок Байпаса ▾";
 
-    document.getElementById("wgTabWarpBtn").classList.toggle("btn-accent", wgActiveSourceTab === "warp");
+    document.getElementById("wgTabOperaBtn").classList.toggle("btn-accent", wgActiveSourceTab === "opera");
     document.getElementById("wgTabPeerBtn").classList.toggle("btn-accent", wgActiveSourceTab === "peer");
-    document.getElementById("wgTabCustomBtn").classList.toggle("btn-accent", wgActiveSourceTab === "custom");
-    document.getElementById("wgPaneWarp").classList.toggle("hidden", wgActiveSourceTab !== "warp");
+    document.getElementById("wgTabWgGroupBtn").classList.toggle("btn-accent", wgActiveSourceTab === "wg");
+    document.getElementById("wgTabProxyBtn").classList.toggle("btn-accent", wgActiveSourceTab === "proxy");
+
+    document.getElementById("wgPaneOpera").classList.toggle("hidden", wgActiveSourceTab !== "opera");
     document.getElementById("wgPanePeer").classList.toggle("hidden", wgActiveSourceTab !== "peer");
-    document.getElementById("wgPaneCustom").classList.toggle("hidden", wgActiveSourceTab !== "custom");
+    document.getElementById("wgPaneWgGroup").classList.toggle("hidden", wgActiveSourceTab !== "wg");
+    document.getElementById("wgPaneProxy").classList.toggle("hidden", wgActiveSourceTab !== "proxy");
+
+    document.getElementById("wgSubTabCustomBtn").classList.toggle("active", wgActiveWgSubTab === "custom");
+    document.getElementById("wgSubTabWarpBtn").classList.toggle("active", wgActiveWgSubTab === "warp");
+    document.getElementById("wgPaneCustom").classList.toggle("hidden", wgActiveWgSubTab !== "custom");
+    document.getElementById("wgPaneWarp").classList.toggle("hidden", wgActiveWgSubTab !== "warp");
   }
 
   function renderDirtyBar() {
@@ -2193,12 +2435,14 @@
       "● Несохранённые переключения маршрутов на этом сервере: " + dirtyCnt;
 
     var wgOff = !wgLocal || wgLocal.mode === "off" || wgLocal.status === "off";
-    var needsWarpOffer = wgOff && anyGroupHasEffectiveMode("wg") && (!wgLocal || wgLocal.role !== "ru_relay");
-    var warpBtn = document.getElementById("rulesSaveWithWarpBtn");
-    warpBtn.classList.toggle("hidden", !needsWarpOffer);
-    document.getElementById("rulesDirtySub").textContent = needsWarpOffer
-      ? "Выбран режим «Байпас WG», но туннель пока выключен — можно автоматически поднять Cloudflare WARP и применить маршруты одной кнопкой."
-      : "Нажмите «Сохранить и применить», чтобы атомарно обновить правила AdGuard Home и SNIProxy без обрыва активных сессий.";
+    var needsBypassOffer = wgOff && anyGroupHasEffectiveMode("wg") && (!wgLocal || wgLocal.role !== "ru_relay");
+    var recTitle = formatOperaRegionTitle(getRecommendedOperaRegion());
+    var bypassBtn = document.getElementById("rulesSaveWithWarpBtn");
+    bypassBtn.textContent = "⚡ Включить Байпас Opera (" + getRecommendedOperaRegion() + ") и применить";
+    bypassBtn.classList.toggle("hidden", !needsBypassOffer);
+    document.getElementById("rulesDirtySub").textContent = needsBypassOffer
+      ? ("Выбран режим «Байпас», но движок пока выключен — можно автоматически поднять Opera " + recTitle + " и применить маршруты одной кнопкой.")
+      : "Нажмите «Сохранить и применить», чтобы атомарно обновить правила AdGuard Home, SNIProxy и Xray без обрыва активных сессий.";
   }
 
   function renderCopyFromNodeControls() {
@@ -2269,7 +2513,7 @@
       if (f === "all") btn.textContent = "Все (" + cntAll + ")";
       else if (f === "direct") btn.textContent = "⚪ Без прокси (" + cntDirect + ")";
       else if (f === "proxy") btn.textContent = "🔵 Прокси-адрес (" + cntProxy + ")";
-      else if (f === "wg") btn.textContent = "🟣 Байпас WG (" + cntWg + ")";
+      else if (f === "wg") btn.textContent = "🟣 Байпас (" + cntWg + ")";
     });
 
     var q = (document.getElementById("rulesSearchInput").value || "").trim().toLowerCase();
@@ -2643,7 +2887,7 @@
     });
   }
 
-  function savePendingModes(autoEnableWarp, afterSaveCb) {
+  function savePendingModes(autoEnableBypass, afterSaveCb) {
     var modesMap = {};
     (dnsRules.groups || []).forEach(function(g) {
       modesMap[g.group_id] = getGroupEffectiveMode(g);
@@ -2653,20 +2897,20 @@
     btnSave.disabled = true;
     btnWarp.disabled = true;
     var origText = btnSave.textContent;
-    btnSave.textContent = autoEnableWarp ? "⏳ Запуск WARP и применение…" : "⏳ Применение…";
+    btnSave.textContent = autoEnableBypass ? "⏳ Запуск Opera и применение…" : "⏳ Применение…";
 
     dnsRulesAction({
       action: "set_local_modes",
       modes: modesMap,
-      auto_enable_warp: !!autoEnableWarp
+      auto_enable_bypass: !!autoEnableBypass
     }, function() {
       pendingLocalModes = {};
       btnSave.disabled = false;
       btnWarp.disabled = false;
       btnSave.textContent = origText;
-      showToast(autoEnableWarp
-        ? "✓ Авто-WARP подключён и маршруты применены!"
-        : "✓ Маршруты Smart DNS сохранены и применены!");
+      showToast(autoEnableBypass
+        ? "✓ Байпас Opera подключён и маршруты применены!"
+        : "✓ Маршруты Smart DNS и VPN сохранены и применены!");
       if (afterSaveCb) afterSaveCb();
     }, function() {
       btnSave.disabled = false;
@@ -2696,8 +2940,8 @@
         if (okMessage) showToast(okMessage);
       } else {
         var msg = (res.body && (res.body.message || res.body.error)) || ("Код " + res.status);
-        errEl.textContent = "Ошибка WG: " + msg;
-        showToast("Ошибка WG: " + msg);
+        errEl.textContent = "Ошибка Байпаса: " + msg;
+        showToast("Ошибка Байпаса: " + msg);
       }
     }).catch(function() {
       if (btnEl) {
@@ -2705,7 +2949,7 @@
         btnEl.textContent = prevLabel;
       }
       errEl.textContent = "Сетевая ошибка при обращении к /api/dns/wg-tunnel";
-      showToast("Сетевая ошибка при настройке WG-туннеля");
+      showToast("Сетевая ошибка при настройке маршрута Байпаса");
     });
   }
 
@@ -2728,14 +2972,14 @@
     document.getElementById("pendingJumpBanner").classList.add("hidden");
   });
 
-  // Bindings: WG Tunnel Card
+  // Bindings: Universal Multi-Engine Bypass Card (Opera / Peer / WG & WARP / Custom Proxy)
   document.getElementById("wgConfigToggleBtn").addEventListener("click", function() {
     wgConfigDrawerOpen = !wgConfigDrawerOpen;
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
   });
-  document.getElementById("wgTabWarpBtn").addEventListener("click", function() {
-    wgActiveSourceTab = "warp";
+  document.getElementById("wgTabOperaBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "opera";
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
   });
@@ -2744,30 +2988,77 @@
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
   });
-  document.getElementById("wgTabCustomBtn").addEventListener("click", function() {
-    wgActiveSourceTab = "custom";
+  document.getElementById("wgTabWgGroupBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "wg";
     document.getElementById("wgActionErr").textContent = "";
     renderWgCard();
   });
+  document.getElementById("wgTabProxyBtn").addEventListener("click", function() {
+    wgActiveSourceTab = "proxy";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+  document.getElementById("wgSubTabCustomBtn").addEventListener("click", function() {
+    wgActiveWgSubTab = "custom";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+  document.getElementById("wgSubTabWarpBtn").addEventListener("click", function() {
+    wgActiveWgSubTab = "warp";
+    document.getElementById("wgActionErr").textContent = "";
+    renderWgCard();
+  });
+
+  Array.prototype.forEach.call(document.getElementById("wgOperaRegionSeg").querySelectorAll(".route-seg-btn"), function(btn) {
+    btn.addEventListener("click", function() {
+      selectedOperaRegion = normalizeOperaRegion(btn.getAttribute("data-region"));
+      userTouchedOperaRegion = true;
+      renderWgCard();
+    });
+  });
+
+  document.getElementById("wgQuickWarpBtn").addEventListener("click", function(e) {
+    var rec = getRecommendedOperaRegion();
+    selectedOperaRegion = rec;
+    wgTunnelAction(
+      { action: "enable_opera", region: rec },
+      e.currentTarget,
+      "⏳ Запуск Opera…",
+      "✓ Байпас Opera " + formatOperaRegionTitle(rec) + " включён!"
+    );
+  });
+
+  document.getElementById("wgApplyOperaBtn").addEventListener("click", function(e) {
+    var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    wgTunnelAction(
+      { action: "enable_opera", region: reg },
+      e.currentTarget,
+      "⏳ Подключение Opera…",
+      "✓ Байпас Opera " + formatOperaRegionTitle(reg) + " активирован!",
+      function() {
+        wgConfigDrawerOpen = false;
+      }
+    );
+  });
+
   document.getElementById("wgApplyPeerBtn").addEventListener("click", function(e) {
     var peerNid = document.getElementById("wgPeerNodeSelect").value;
     if (!peerNid) {
       document.getElementById("wgActionErr").textContent = "Выберите зарубежную ноду кластера.";
       return;
     }
-    wgTunnelAction({ action: "set_mesh_peer", peer_node_id: peerNid }, e.currentTarget, "⏳ Подключение каскада…", "✓ Выход Байпас WG переключён на выбранную ноду кластера!", function() {
+    wgTunnelAction({ action: "set_mesh_peer", peer_node_id: peerNid }, e.currentTarget, "⏳ Подключение каскада…", "✓ Маршрут «Байпас» переключён на выбранную ноду кластера!", function() {
       wgConfigDrawerOpen = false;
     });
   });
-  document.getElementById("wgQuickWarpBtn").addEventListener("click", function(e) {
-    wgTunnelAction({ action: "enable_warp", license_key: "" }, e.currentTarget, "⏳ Подключение WARP…", "✓ Cloudflare WARP подключён!");
-  });
+
   document.getElementById("wgApplyWarpBtn").addEventListener("click", function(e) {
     var lic = document.getElementById("wgWarpLicenseInput").value.trim();
     wgTunnelAction({ action: "enable_warp", license_key: lic }, e.currentTarget, "⏳ Регистрация WARP…", "✓ Cloudflare WARP активирован!", function() {
       wgConfigDrawerOpen = false;
     });
   });
+
   document.getElementById("wgConfFileInput").addEventListener("change", function(e) {
     var file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -2785,6 +3076,7 @@
     reader.readAsText(file, "utf-8");
     e.target.value = "";
   });
+
   document.getElementById("wgApplyCustomBtn").addEventListener("click", function(e) {
     var confText = document.getElementById("wgCustomConfTextarea").value.trim();
     var errEl = document.getElementById("wgActionErr");
@@ -2797,21 +3089,49 @@
       wgConfigDrawerOpen = false;
     });
   });
+
+  document.getElementById("wgApplyProxyBtn").addEventListener("click", function(e) {
+    var rawProxy = document.getElementById("wgCustomProxyInput").value.trim();
+    var errEl = document.getElementById("wgActionErr");
+    if (!rawProxy) {
+      errEl.textContent = "Введите URL прокси (например socks5://user:pass@ip:port или http://ip:port).";
+      document.getElementById("wgCustomProxyInput").focus();
+      return;
+    }
+    if (!/^(socks5h?|https?):\/\//i.test(rawProxy)) {
+      errEl.textContent = "Укажите протокол в начале адреса: socks5://... или http://...";
+      document.getElementById("wgCustomProxyInput").focus();
+      return;
+    }
+    wgTunnelAction({ action: "set_custom_proxy", proxy_url: rawProxy }, e.currentTarget, "⏳ Проверка прокси…", "✓ Пользовательский прокси подключён!", function() {
+      document.getElementById("wgCustomProxyInput").value = "";
+      wgConfigDrawerOpen = false;
+    });
+  });
+
+  document.getElementById("wgFailoverPolicySelect").addEventListener("change", function(e) {
+    var pol = e.target.value === "direct_only" ? "direct_only" : "cluster_then_direct";
+    wgTunnelAction({ action: "set_failover_policy", failover_policy: pol }, null, "", "✓ Политика авто-страховки обновлена");
+  });
+
   document.getElementById("wgCheckBtn").addEventListener("click", function(e) {
     wgTunnelAction({ action: "check" }, e.currentTarget, "⏳ Проверка…", "", function(body) {
       var st = (body && body.wg_local) || wgLocal;
       if (st && st.status === "active") {
-        showToast("✓ Туннель работает • Выходной IP: " + (st.exit_ip || "OK") + (st.exit_country ? (" (" + st.exit_country + ")") : ""));
+        showToast("✓ Байпас работает • Выходной IP: " + (st.exit_ip || "OK") + (st.exit_country ? (" (" + st.exit_country + ")") : ""));
+      } else if (st && st.status === "failover_peer") {
+        showToast("🟡 Работает авто-резерв через ноду «" + (st.failover_peer_name || "кластера") + "»");
       } else {
-        showToast("Статус WG: " + ((st && (st.last_error || st.status)) || "проверено"));
+        showToast("Статус Байпаса: " + ((st && (st.last_error || st.status)) || "проверено"));
       }
     });
   });
+
   document.getElementById("wgDisableBtn").addEventListener("click", function(e) {
     var btn = e.currentTarget;
     if (!confirmingDisableWg) {
       confirmingDisableWg = true;
-      btn.textContent = "⚠️ Отключить WG?";
+      btn.textContent = "⚠️ Отключить Байпас?";
       if (disableWgTimer) clearTimeout(disableWgTimer);
       disableWgTimer = setTimeout(function() {
         confirmingDisableWg = false;
@@ -2821,7 +3141,7 @@
     }
     confirmingDisableWg = false;
     if (disableWgTimer) clearTimeout(disableWgTimer);
-    wgTunnelAction({ action: "disable" }, btn, "⏳ Отключение…", "Туннель «Байпас WG» отключён");
+    wgTunnelAction({ action: "disable" }, btn, "⏳ Отключение…", "Маршрут «Байпас» отключён");
   });
 
   // Bindings: Sticky Dirty Bar

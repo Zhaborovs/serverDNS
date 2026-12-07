@@ -32,8 +32,27 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 DEFAULT_GEO_PRESET_PATH = Path(__file__).resolve().parents[2] / "config" / "presets" / "geo_domains.list"
 
 VALID_DNS_MODES: tuple[str, ...] = ("direct", "proxy", "wg")
-VALID_WG_MODES: tuple[str, ...] = ("off", "warp_auto", "custom_wg", "mesh_peer")
-VALID_WG_STATUSES: tuple[str, ...] = ("off", "active", "degraded", "error")
+VALID_WG_MODES: tuple[str, ...] = (
+    "off",
+    "opera_auto",
+    "mesh_peer",
+    "custom_wg",
+    "warp_auto",
+    "custom_proxy",
+)
+VALID_WG_STATUSES: tuple[str, ...] = ("off", "active", "failover_peer", "degraded", "error")
+VALID_OPERA_REGIONS: tuple[str, ...] = ("AM", "EU", "AS")
+VALID_FAILOVER_POLICIES: tuple[str, ...] = ("cluster_then_direct", "direct_only")
+
+
+def recommend_opera_region(country_code: str) -> str:
+    """Return optimal Opera regional pool (`AM`, `EU`, `AS`) for a node's 2-letter ISO country code."""
+    cc = (country_code or "").strip().upper()
+    if cc in {"US", "CA", "MX", "BR", "AR"}:
+        return "AM"
+    if cc in {"JP", "SG", "HK", "KR", "IN", "KZ"}:
+        return "AS"
+    return "EU"
 _FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _ADMIN_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 
@@ -2586,17 +2605,31 @@ class MeshDB:
     ) -> dict[str, list[str]]:
         """
         Compile a node's effective domain routing sets:
-        - `wg_domains`: active domains routed into `10.200.99.2:14443` (`netns combain-warp`), sorted by specificity.
-          When `wg_tunnel_active=False` (tunnel off or Fail-Open degraded), `wg`-mode groups gracefully
+        - `wg_domains`: active domains routed into the node's `🟣 Байпас` engine, sorted by specificity.
+          When `wg_tunnel_active=False` (engine off or Fail-Open degraded), `wg`-mode groups gracefully
           fall back into `proxy_domains` so Smart DNS never blackholes user traffic!
-        - `proxy_domains`: active domains routed directly via the node's own IP (`*:443` / cascade), sorted by specificity.
-        - `all_rewritten_domains`: union (`wg_domains + proxy_domains`) written into AdGuard Home `$dnsrewrite`.
+        - `proxy_domains`: active domains routed via the node's own IP (`*:443` / cascade) + `transit_sni_domains`
+          on `exit` nodes, sorted by specificity.
+        - `transit_sni_domains`: domains belonging to groups enabled as `"wg"` on any peer node in the cluster
+          that are locally `"direct"` on this `exit` node — included in `sniproxy` `proxy_domains` (so `mesh_peer`
+          cascade / failover from a peer is always accepted on `:443`) WITHOUT rewriting local AdGuard Home DNS!
+        - `all_rewritten_domains`: strictly local union (`local wg + local proxy`) written into AdGuard Home `$dnsrewrite`.
         - `direct_exception_domains`: domains in `direct` groups or `disabled_domains` that are subdomains of an
           active rewritten parent domain, emitted as `@@||sub.domain^$dnsrewrite` in AdGuard Home.
+        - `wg_exception_domains`: domains not in `wg_domains` (`direct` or `proxy`) that are subdomains of an active
+          `wg_domains` parent domain, used by Xray server routing to exempt specific subdomains above `combain-bypass`.
         """
+        nid = (node_id or "").strip()
         with self._lock:
             groups = self.list_dns_rule_groups(include_deleted=False)
-            modes = self.get_node_dns_modes(node_id)
+            modes = self.get_node_dns_modes(nid)
+            local_node = self.get_node(nid) if nid else None
+            peer_nodes = [
+                n
+                for n in self.list_nodes(include_deleted=False)
+                if not nid or str(n.get("node_id") or "") != nid
+            ]
+            all_node_modes = self.get_all_node_dns_modes() if peer_nodes else {}
 
         domain_mode: dict[str, str] = {}
         explicitly_direct: set[str] = set()
@@ -2619,17 +2652,40 @@ class MeshDB:
         explicitly_direct -= set(domain_mode.keys())
 
         wg_doms: list[str] = []
-        proxy_doms: list[str] = []
+        local_proxy_set: set[str] = set()
         for dom, m in domain_mode.items():
             if m == "wg" and wg_tunnel_active:
                 wg_doms.append(dom)
             else:
-                proxy_doms.append(dom)
+                local_proxy_set.add(dom)
 
+        # Collect transit SNI domains on `exit` nodes so peer `mesh_peer` / `failover_peer` cascades
+        # work even when a group is locally set to `direct` (`⚪ Без прокси`) on this exit node.
+        local_role = str((local_node or {}).get("role") or "exit")
+        transit_set: set[str] = set()
+        if peer_nodes and local_role == "exit":
+            for grp in groups:
+                gid = grp["group_id"]
+                def_m = grp["default_mode"]
+                per_node = all_node_modes.get(gid, {})
+                peer_uses_wg = any(
+                    per_node.get(str(p.get("node_id") or ""), def_m) == "wg"
+                    for p in peer_nodes
+                )
+                if not peer_uses_wg:
+                    continue
+                dis_set = set(grp["disabled_domains"])
+                for dom in grp["domains"]:
+                    if dom in dis_set or dom in domain_mode:
+                        continue
+                    transit_set.add(dom)
+
+        proxy_doms = sorted(local_proxy_set | transit_set, key=domain_specificity_key)
+        transit_doms = sorted(transit_set, key=domain_specificity_key)
         wg_doms.sort(key=domain_specificity_key)
-        proxy_doms.sort(key=domain_specificity_key)
         all_rewritten = sorted(domain_mode.keys(), key=domain_specificity_key)
         rewritten_set = set(all_rewritten)
+        wg_set = set(wg_doms)
 
         # Detect direct subdomains covered by a broader rewritten parent domain (e.g. `foo.google.com` vs `google.com`)
         direct_exceptions: list[str] = []
@@ -2641,11 +2697,25 @@ class MeshDB:
                     direct_exceptions.append(d_dom)
                     break
 
+        # Detect non-WG subdomains (`direct` or `proxy`) covered by a broader `wg_domains` parent domain
+        wg_exceptions: list[str] = []
+        if wg_set:
+            non_wg_candidates = sorted(explicitly_direct | local_proxy_set, key=domain_specificity_key)
+            for c_dom in non_wg_candidates:
+                parts = c_dom.split(".")
+                for i in range(1, len(parts) - 1):
+                    parent = ".".join(parts[i:])
+                    if parent in wg_set:
+                        wg_exceptions.append(c_dom)
+                        break
+
         return {
             "wg_domains": wg_doms,
             "proxy_domains": proxy_doms,
+            "transit_sni_domains": transit_doms,
             "all_rewritten_domains": all_rewritten,
             "direct_exception_domains": direct_exceptions,
+            "wg_exception_domains": wg_exceptions,
         }
 
     # ------------------------------------------------------------------

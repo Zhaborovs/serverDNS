@@ -1100,14 +1100,18 @@ def cmd_sync_now(args: argparse.Namespace) -> int:
 
 
 def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
-    """Manage local WireGuard / Cloudflare WARP bypass tunnel and reconcile DNS routing."""
+    """Manage local multi-engine Bypass (`Opera` / `WG` / `WARP` / `Cluster Peer` / `Custom Proxy`) and reconcile DNS/Xray."""
     from scripts.py_helpers.warp_manager import (
         check_wg_tunnel_health,
         disable_wg_tunnel,
+        enable_custom_proxy_tunnel,
         enable_custom_wg_tunnel,
+        enable_mesh_peer_tunnel,
+        enable_opera_tunnel,
         enable_warp_tunnel,
         get_local_wg_state,
         reconcile_local_dns_routing,
+        set_bypass_failover_policy,
     )
 
     db_path = _resolve_db_path(args)
@@ -1116,21 +1120,103 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
         nid = db.get_meta("local_node_id", "")
         ln = db.get_node(nid) if nid else None
         role = str((ln or {}).get("role") or "exit")
+        node_cc = str((ln or {}).get("country_code") or "")
+        own_ips = {
+            s
+            for s in (
+                str((ln or {}).get("public_ip") or "").strip(),
+                str((ln or {}).get("public_ipv6") or "").strip(),
+            )
+            if s
+        }
         cmd = args.command
         try:
             if cmd == "wg-status":
-                st, _ = check_wg_tunnel_health(sdir, role=role) if get_local_wg_state(sdir, role=role)["mode"] != "off" else (get_local_wg_state(sdir, role=role), False)
+                cur_st = get_local_wg_state(sdir, role=role, node_country=node_cc)
+                if cur_st["mode"] != "off":
+                    st, _ = check_wg_tunnel_health(
+                        sdir,
+                        role=role,
+                        node_country=node_cc,
+                        db=db,
+                        local_node_id=nid,
+                        explicit_manual_check=True,
+                    )
+                else:
+                    st = cur_st
+            elif cmd == "wg-enable-opera":
+                st = enable_opera_tunnel(
+                    sdir,
+                    region=getattr(args, "region", ""),
+                    role=role,
+                    node_country=node_cc,
+                )
             elif cmd == "wg-enable-warp":
-                st = enable_warp_tunnel(sdir, license_key=getattr(args, "license", ""), role=role)
+                st = enable_warp_tunnel(
+                    sdir,
+                    license_key=getattr(args, "license", ""),
+                    role=role,
+                    node_country=node_cc,
+                )
             elif cmd == "wg-set-custom":
                 conf_file = Path(args.conf_file)
                 if not conf_file.is_file():
                     print(f"[ERR] Файл не найден: {conf_file}", file=sys.stderr)
                     return 1
-                own = {str((ln or {}).get("public_ip") or "")}
-                st = enable_custom_wg_tunnel(sdir, conf_file.read_text(encoding="utf-8"), role=role, own_ips=own)
+                st = enable_custom_wg_tunnel(
+                    sdir,
+                    conf_file.read_text(encoding="utf-8"),
+                    role=role,
+                    node_country=node_cc,
+                    own_ips=own_ips,
+                )
+            elif cmd == "wg-set-proxy":
+                st = enable_custom_proxy_tunnel(
+                    sdir,
+                    str(getattr(args, "url", "") or ""),
+                    role=role,
+                    node_country=node_cc,
+                    own_ips=own_ips,
+                )
+            elif cmd == "wg-set-peer":
+                peer_query = str(getattr(args, "peer", "") or "").strip()
+                peer = None
+                for cand in db.list_nodes(include_deleted=False):
+                    if cand["node_id"] != nid and (cand["node_id"] == peer_query or cand["name"] == peer_query):
+                        peer = cand
+                        break
+                if not peer:
+                    print(f"[ERR] Соседняя нода не найдена: {peer_query}", file=sys.stderr)
+                    return 1
+                if str(peer.get("role") or "exit") == "ru_relay":
+                    print("[ERR] Транзитный РФ-релей нельзя использовать как выход Байпаса.", file=sys.stderr)
+                    return 1
+                if str(peer.get("wg_mode") or "off") == "mesh_peer":
+                    print(f"[ERR] На ноде '{peer.get('name')}' уже включён каскад на другую ноду (петля!).", file=sys.stderr)
+                    return 1
+                target_ip = str(peer.get("mesh_ip") or peer.get("public_ip") or "").strip()
+                if not target_ip:
+                    print("[ERR] У выбранной ноды не задан IP в кластере wg-mesh0.", file=sys.stderr)
+                    return 1
+                st = enable_mesh_peer_tunnel(
+                    sdir,
+                    peer_node_id=str(peer["node_id"]),
+                    peer_name=str(peer.get("name") or peer["node_id"]),
+                    peer_target_ip=target_ip,
+                    peer_public_ip=str(peer.get("public_ip") or target_ip),
+                    peer_country=str(peer.get("country_code") or ""),
+                    role=role,
+                    node_country=node_cc,
+                )
+            elif cmd == "wg-set-failover":
+                st = set_bypass_failover_policy(
+                    sdir,
+                    str(getattr(args, "policy", "cluster_then_direct")),
+                    role=role,
+                    node_country=node_cc,
+                )
             elif cmd == "wg-disable":
-                st = disable_wg_tunnel(sdir, role=role)
+                st = disable_wg_tunnel(sdir, role=role, node_country=node_cc)
             else:
                 return 2
         except Exception as exc:
@@ -1153,9 +1239,19 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps(st, ensure_ascii=False, indent=2))
         else:
+            extra_lbl = ""
+            if st["mode"] == "opera_auto":
+                extra_lbl = f" opera_region={st.get('opera_region')}"
+            elif st["mode"] == "custom_proxy":
+                extra_lbl = f" proxy={st.get('masked_proxy_url') or '-'}"
+            elif st["mode"] == "mesh_peer":
+                extra_lbl = f" peer={st.get('peer_name') or '-'}"
+            if st["status"] == "failover_peer" and st.get("failover_peer_name"):
+                extra_lbl += f" failover_peer={st['failover_peer_name']}"
             print(
-                f"[OK] WG Bypass: mode={st['mode']} status={st['status']} "
-                f"exit_ip={st['exit_ip'] or '-'} ({st['exit_country'] or '-'}) endpoint={st['endpoint'] or '-'}"
+                f"[OK] Bypass: mode={st['mode']} status={st['status']}{extra_lbl} "
+                f"exit_ip={st['exit_ip'] or '-'} ({st['exit_country'] or '-'}) "
+                f"failover={st.get('failover_policy')} endpoint={st['endpoint'] or '-'}"
             )
             if st.get("last_error"):
                 print(f"     Note: {st['last_error']}")
@@ -1163,11 +1259,11 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
 
 
 def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
-    """List or switch 3-way DNS rule group modes on this node and reconcile AdGuard + SNIProxy."""
+    """List or switch 3-way DNS rule group modes on this node and reconcile AdGuard + SNIProxy + Xray."""
     from scripts.py_helpers.warp_manager import (
         _is_linux_root_runtime,
         check_wg_tunnel_health,
-        enable_warp_tunnel,
+        enable_opera_tunnel,
         get_local_wg_state,
         reconcile_local_dns_routing,
     )
@@ -1183,16 +1279,23 @@ def cmd_dns_rules_cli(args: argparse.Namespace) -> int:
                 return
             node = db.get_node(nid) if nid else None
             role = str((node or {}).get("role") or "exit")
+            node_cc = str((node or {}).get("country_code") or "")
             if role == "ru_relay":
                 return
             local_modes = db.get_node_dns_modes(nid)
             if not any(v == "wg" for v in local_modes.values()):
                 return
-            cur_wg = get_local_wg_state(sdir, role=role)
+            cur_wg = get_local_wg_state(sdir, role=role, node_country=node_cc)
             if cur_wg["mode"] == "off":
-                st_new = enable_warp_tunnel(sdir, role=role)
-            elif cur_wg["status"] != "active":
-                st_new, _ = check_wg_tunnel_health(sdir, role=role)
+                st_new = enable_opera_tunnel(sdir, region="", role=role, node_country=node_cc)
+            elif cur_wg["status"] not in ("active", "failover_peer"):
+                st_new, _ = check_wg_tunnel_health(
+                    sdir,
+                    role=role,
+                    node_country=node_cc,
+                    db=db,
+                    local_node_id=nid,
+                )
             else:
                 return
             if nid and db.get_node(nid):
@@ -1493,8 +1596,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync-now", parents=[common], help="Trigger immediate P2P sync")
     p_sync.add_argument("--node-id", default="")
 
-    # WG / WARP bypass & 3-mode DNS rules CLI
-    sub.add_parser("wg-status", parents=[common], help="Show local WireGuard / Cloudflare WARP bypass status")
+    # Multi-engine Bypass (Opera / WG / WARP / Cluster Peer / Custom Proxy) & 3-mode DNS rules CLI
+    sub.add_parser("wg-status", parents=[common], help="Show local Bypass status and run healthcheck")
+
+    p_wgeo = sub.add_parser("wg-enable-opera", parents=[common], help="Enable 1-click Opera Regional Proxy (AM/EU/AS)")
+    p_wgeo.add_argument("--region", default="", help="Opera region: AM (Americas/US), EU (Europe), AS (Asia), or empty for auto")
+    p_wgeo.add_argument("--no-sync", action="store_true")
+
     p_wgew = sub.add_parser("wg-enable-warp", parents=[common], help="Enable 1-click Cloudflare WARP bypass")
     p_wgew.add_argument("--license", default="", help="Optional WARP+ license key")
     p_wgew.add_argument("--no-sync", action="store_true")
@@ -1503,7 +1611,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_wgc.add_argument("--conf-file", required=True, help="Path to WireGuard .conf file")
     p_wgc.add_argument("--no-sync", action="store_true")
 
-    p_wgd = sub.add_parser("wg-disable", parents=[common], help="Disable local WireGuard / WARP bypass")
+    p_wgprx = sub.add_parser("wg-set-proxy", parents=[common], help="Activate custom SOCKS5 or HTTP CONNECT proxy")
+    p_wgprx.add_argument("--url", required=True, help="Proxy URL (socks5://user:pass@ip:port or http://ip:port)")
+    p_wgprx.add_argument("--no-sync", action="store_true")
+
+    p_wgpeer = sub.add_parser("wg-set-peer", parents=[common], help="Route Bypass groups via a foreign cluster exit peer")
+    p_wgpeer.add_argument("--peer", required=True, help="Peer node_id or name")
+    p_wgpeer.add_argument("--no-sync", action="store_true")
+
+    p_wgfb = sub.add_parser("wg-set-failover", parents=[common], help="Set automatic failover policy")
+    p_wgfb.add_argument("--policy", choices=("cluster_then_direct", "direct_only"), required=True)
+    p_wgfb.add_argument("--no-sync", action="store_true")
+
+    p_wgd = sub.add_parser("wg-disable", parents=[common], help="Disable local Bypass engine")
     p_wgd.add_argument("--no-sync", action="store_true")
 
     sub.add_parser("dns-rules-list", parents=[common], help="List Smart DNS rule groups and local 3-way modes")
@@ -1512,7 +1632,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_drm.add_argument("--mode", choices=("direct", "proxy", "wg"), required=True)
     p_drm.add_argument("--no-sync", action="store_true")
 
-    sub.add_parser("dns-reconcile", parents=[common], help="Compile and hot-apply DNS rules to AdGuard + SNIProxy")
+    sub.add_parser("dns-reconcile", parents=[common], help="Compile and hot-apply DNS rules to AdGuard + SNIProxy + Xray")
 
     return parser
 
@@ -1524,7 +1644,16 @@ def main(argv: list[str] | None = None) -> int:
     cmd = args.command
     if cmd in ("init-node", "upsert-local-node"):
         return cmd_init_node(args)
-    if cmd in ("wg-status", "wg-enable-warp", "wg-set-custom", "wg-disable"):
+    if cmd in (
+        "wg-status",
+        "wg-enable-opera",
+        "wg-enable-warp",
+        "wg-set-custom",
+        "wg-set-proxy",
+        "wg-set-peer",
+        "wg-set-failover",
+        "wg-disable",
+    ):
         return cmd_wg_tunnel_cli(args)
     if cmd in ("dns-rules-list", "dns-rules-set-mode", "dns-reconcile"):
         return cmd_dns_rules_cli(args)

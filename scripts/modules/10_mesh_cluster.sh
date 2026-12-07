@@ -1168,40 +1168,66 @@ mod_mesh_dns_and_location_menu() {
                 ;;
             9)
                 echo ""
-                echo -e "${BOLD}--- Туннель Байпас WG (только этот сервер) ---${NC}"
+                echo -e "${BOLD}--- Маршрут «Байпас» (Opera / Нода / WG / Proxy — только этот сервер) ---${NC}"
                 python3 "$py_bin" wg-status --state-dir "${STATE_DIR}" || true
                 echo ""
-                echo -e "${BOLD}--- Группы маршрутов Smart DNS на этом сервере ---${NC}"
+                echo -e "${BOLD}--- Группы маршрутов Smart DNS & VPN на этом сервере ---${NC}"
                 python3 "$py_bin" dns-rules-list --state-dir "${STATE_DIR}" || true
                 echo ""
-                echo " w1) Включить Авто Cloudflare WARP + пустить Google Gemini в Байпас WG (1 клик)"
+                echo " o1) ⚡ Включить Opera Байпас (авто-регион AM/EU/AS) + пустить Google Gemini в Байпас (1 клик ★)"
+                echo " o2) Включить / сменить регион Opera Байпас (AM = Америка/США | EU = Европа | AS = Азия)"
+                echo " p1) Выводить Байпас через соседнюю ноду кластера (каскад wg-mesh0)"
+                echo " p2) Подключить свой Proxy (socks5://user:pass@ip:port или http://ip:port)"
+                echo " w1) Подключить свой конфиг WireGuard (.conf файл, напр. ProtonVPN US-FREE)"
                 echo " w2) Включить Авто Cloudflare WARP (с опциональным ключом WARP+)"
-                echo " w3) Подключить свой конфиг WireGuard (.conf файл)"
-                echo " w4) Переключить режим любой группы (direct / proxy / wg)"
-                echo " w0) Выключить Байпас WG на этом сервере"
+                echo " r1) Переключить режим любой группы (direct = Без прокси / proxy = Прокси-адрес / wg = Байпас)"
+                echo " f1) Страховка при сбое (cluster_then_direct = Нода -> Прямой | direct_only = Только прямой)"
+                echo " w0) Выключить Байпас на этом сервере"
                 local wg_act
-                read -rp "Действие [w1/w2/w3/w4/w0 или Enter = назад]: " wg_act
+                read -rp "Действие [o1/o2/p1/p2/w1/w2/r1/f1/w0 или Enter = назад]: " wg_act
                 case "$wg_act" in
-                    w1)
-                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-warp --state-dir "${STATE_DIR}" && \
+                    o1)
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-opera --state-dir "${STATE_DIR}" && \
                         MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-rules-set-mode --state-dir "${STATE_DIR}" --group google_gemini --mode wg || \
-                        log_warn "Ошибка включения WARP для Google Gemini."
+                        log_warn "Ошибка включения Opera Байпас для Google Gemini."
+                        ;;
+                    o2)
+                        local op_reg=""
+                        read -rp "Регион Opera [AM = США / EU = Европа / AS = Азия, Enter = авто по стране сервера]: " op_reg
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-opera --state-dir "${STATE_DIR}" --region "$op_reg" || log_warn "Ошибка включения Opera Байпас."
+                        ;;
+                    p1)
+                        python3 "$py_bin" node-list --state-dir "${STATE_DIR}" || true
+                        local p_node=""
+                        read -rp "Имя или ID соседней зарубежной ноды кластера: " p_node
+                        [[ -n "$p_node" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-peer --state-dir "${STATE_DIR}" --peer "$p_node" || true
+                        ;;
+                    p2)
+                        local prx_url=""
+                        read -rp "URL прокси (socks5://user:pass@ip:port или http://ip:port): " prx_url
+                        [[ -n "$prx_url" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-proxy --state-dir "${STATE_DIR}" --url "$prx_url" || true
+                        ;;
+                    w1)
+                        local w_cf=""
+                        read -rp "Путь к файлу WireGuard .conf на сервере: " w_cf
+                        [[ -n "$w_cf" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-custom --state-dir "${STATE_DIR}" --conf-file "$w_cf" || true
                         ;;
                     w2)
                         local w_lic=""
                         read -rp "Ключ WARP+ (необязательно, Enter = бесплатный WARP): " w_lic
                         MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-enable-warp --state-dir "${STATE_DIR}" --license "$w_lic" || log_warn "Ошибка включения WARP."
                         ;;
-                    w3)
-                        local w_cf=""
-                        read -rp "Путь к файлу WireGuard .conf на сервере: " w_cf
-                        [[ -n "$w_cf" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-custom --state-dir "${STATE_DIR}" --conf-file "$w_cf" || true
-                        ;;
-                    w4)
+                    r1|w4)
                         local g_id g_mode
-                        read -rp "GROUP_ID (напр. google_gemini, openai, anthropic): " g_id
-                        read -rp "Режим [direct = Без прокси / proxy = Прокси-адрес / wg = Байпас WG]: " g_mode
+                        read -rp "GROUP_ID (напр. google_gemini, openai, anthropic, ip_checkers): " g_id
+                        read -rp "Режим [direct = Без прокси / proxy = Прокси-адрес / wg = Байпас]: " g_mode
                         [[ -n "$g_id" && -n "$g_mode" ]] && MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" dns-rules-set-mode --state-dir "${STATE_DIR}" --group "$g_id" --mode "$g_mode" || true
+                        ;;
+                    f1)
+                        local fb_pol=""
+                        read -rp "Политика резерва [cluster_then_direct / direct_only] (Enter = cluster_then_direct): " fb_pol
+                        fb_pol="${fb_pol:-cluster_then_direct}"
+                        MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-set-failover --state-dir "${STATE_DIR}" --policy "$fb_pol" || true
                         ;;
                     w0)
                         MESH_SECRET="${MESH_SECRET:-}" python3 "$py_bin" wg-disable --state-dir "${STATE_DIR}" || true

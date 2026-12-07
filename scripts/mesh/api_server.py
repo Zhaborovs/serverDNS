@@ -91,11 +91,14 @@ from .mesh_sync import (
 from ..py_helpers.warp_manager import (
     check_wg_tunnel_health,
     disable_wg_tunnel,
+    enable_custom_proxy_tunnel,
     enable_custom_wg_tunnel,
     enable_mesh_peer_tunnel,
+    enable_opera_tunnel,
     enable_warp_tunnel,
     get_local_wg_state,
     reconcile_local_dns_routing,
+    set_bypass_failover_policy,
 )
 
 
@@ -341,9 +344,12 @@ def _node_label(node: dict[str, Any]) -> str:
 def build_xray_json_subscription(
     user: dict[str, Any],
     healthy_nodes: list[dict[str, Any]],
+    *,
+    db: MeshDB | None = None,
+    exclude_domains: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate multi-node Xray JSON array for all healthy mesh nodes (with country flags & IPv6 fallback)."""
-    ru_rules = get_ru_bypass_routing_rules()
+    default_ru_rules = get_ru_bypass_routing_rules(exclude_domains=exclude_domains)
     docs: list[dict[str, Any]] = []
     client_uuid = str(user["uuid"])
 
@@ -351,6 +357,14 @@ def build_xray_json_subscription(
         domain = str(node.get("base_domain") or "").strip()
         if not domain:
             continue
+        if db is not None and exclude_domains is None:
+            node_excl = db.compile_effective_node_routing(
+                str(node.get("node_id") or ""),
+                wg_tunnel_active=True,
+            ).get("all_rewritten_domains", [])
+            ru_rules = get_ru_bypass_routing_rules(exclude_domains=node_excl)
+        else:
+            ru_rules = default_ru_rules
         flag = _country_to_flag(str(node.get("country_code") or ""), str(node.get("role") or ""))
         label = _node_label(node)
         vless_enc = build_vless_encryption(str(node.get("vless_pub_key") or ""))
@@ -1203,9 +1217,13 @@ class _SharedApiContext:
         agh_api_base_url: str = "http://127.0.0.1:3000",
         agh_config_path: Path | None = None,
         sniproxy_conf_path: Path | None = None,
+        xui_db_path: Path | None = None,
         warp_http_requester: Any | None = None,
         warp_trace_prober: Any | None = None,
         warp_netns_applier: Any | None = None,
+        opera_applier: Any | None = None,
+        proxy_trace_prober: Any | None = None,
+        peer_tcp_prober: Any | None = None,
     ) -> None:
         self.db = db
         self.local_node_id = local_node_id
@@ -1222,9 +1240,13 @@ class _SharedApiContext:
         self.agh_api_base_url = agh_api_base_url
         self.agh_config_path = agh_config_path
         self.sniproxy_conf_path = sniproxy_conf_path
+        self.xui_db_path = xui_db_path
         self.warp_http_requester = warp_http_requester
         self.warp_trace_prober = warp_trace_prober
         self.warp_netns_applier = warp_netns_applier
+        self.opera_applier = opera_applier
+        self.proxy_trace_prober = proxy_trace_prober
+        self.peer_tcp_prober = peer_tcp_prober
 
         self.ip_failures = _BoundedFailureWindow()
         self.subnet_failures = _BoundedFailureWindow()
@@ -1264,7 +1286,34 @@ class _SharedApiContext:
         env = self.load_state_env()
         return str(env.get("MESH_ROLE") or "exit").strip() or "exit"
 
+    def resolve_local_country(self) -> str:
+        if self.local_node_id:
+            ln = self.db.get_node(self.local_node_id)
+            if ln and ln.get("country_code"):
+                return str(ln["country_code"]).strip().upper()
+        env = self.load_state_env()
+        return str(env.get("SERVER_COUNTRY") or "").strip().upper()
+
+    def resolve_own_ips(self) -> set[str]:
+        env = self.load_state_env()
+        own_ips: set[str] = set()
+        for cand in (env.get("SERVER_IP", ""), env.get("SERVER_IPV6", "")):
+            if cand:
+                own_ips.add(str(cand))
+        if self.local_node_id:
+            ln = self.db.get_node(self.local_node_id)
+            if ln:
+                for cand in (ln.get("public_ip") or "", ln.get("public_ipv6") or ""):
+                    if cand:
+                        own_ips.add(str(cand))
+        return own_ips
+
     def reconcile_local_routing(self, *, defer_main_sniproxy_restart: bool = False) -> dict[str, Any]:
+        eff_xui = self.xui_db_path
+        if eff_xui is None and self.sync_engine is not None and self.sync_engine.xui_db_path:
+            cand_xui = Path(self.sync_engine.xui_db_path)
+            if cand_xui.is_file():
+                eff_xui = cand_xui
         return reconcile_local_dns_routing(
             self.db,
             self.state_dir,
@@ -1272,6 +1321,7 @@ class _SharedApiContext:
             agh_config_path=self.agh_config_path,
             agh_api_base_url=self.agh_api_base_url,
             sniproxy_conf_path=self.sniproxy_conf_path,
+            xui_db_path=eff_xui,
             defer_main_sniproxy_restart=defer_main_sniproxy_restart,
         )
 
@@ -2659,7 +2709,12 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         local_has_cascade = self.server.ctx.has_active_local_cascade()
         total_healthy = len(self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id))
         local_role = self.server.ctx.resolve_local_role()
-        wg_local = get_local_wg_state(self.server.ctx.state_dir, role=local_role)
+        local_cc = self.server.ctx.resolve_local_country()
+        wg_local = get_local_wg_state(
+            self.server.ctx.state_dir,
+            role=local_role,
+            node_country=local_cc,
+        )
 
         raw_nodes = self.server.db.list_nodes(include_deleted=False)
         raw_nodes.sort(
@@ -2972,36 +3027,46 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         action = str(data.get("action") or "").strip().lower()
         ctx = self.server.ctx
         role = ctx.resolve_local_role()
+        local_cc = ctx.resolve_local_country()
 
         try:
-            if action == "enable_warp":
+            if action == "enable_opera":
+                wg_state = enable_opera_tunnel(
+                    ctx.state_dir,
+                    region=str(data.get("region") or ""),
+                    role=role,
+                    node_country=local_cc,
+                    opera_applier=ctx.opera_applier,
+                    proxy_prober=ctx.proxy_trace_prober,
+                )
+            elif action == "enable_warp":
                 wg_state = enable_warp_tunnel(
                     ctx.state_dir,
                     license_key=str(data.get("license_key") or ""),
                     role=role,
+                    node_country=local_cc,
                     http_requester=ctx.warp_http_requester,
                     trace_prober=ctx.warp_trace_prober,
                     netns_applier=ctx.warp_netns_applier,
                 )
             elif action == "set_custom_wg":
-                env = ctx.load_state_env()
-                own_ips: set[str] = set()
-                for cand in (env.get("SERVER_IP", ""), env.get("SERVER_IPV6", "")):
-                    if cand:
-                        own_ips.add(cand)
-                if self.server.local_node_id:
-                    ln = self.server.db.get_node(self.server.local_node_id)
-                    if ln:
-                        for cand in (ln.get("public_ip") or "", ln.get("public_ipv6") or ""):
-                            if cand:
-                                own_ips.add(str(cand))
                 wg_state = enable_custom_wg_tunnel(
                     ctx.state_dir,
                     str(data.get("wg_conf") or ""),
                     role=role,
-                    own_ips=own_ips,
+                    node_country=local_cc,
+                    own_ips=ctx.resolve_own_ips(),
                     trace_prober=ctx.warp_trace_prober,
                     netns_applier=ctx.warp_netns_applier,
+                )
+            elif action == "set_custom_proxy":
+                wg_state = enable_custom_proxy_tunnel(
+                    ctx.state_dir,
+                    str(data.get("proxy_url") or ""),
+                    role=role,
+                    node_country=local_cc,
+                    own_ips=ctx.resolve_own_ips(),
+                    proxy_prober=ctx.proxy_trace_prober,
                 )
             elif action == "set_mesh_peer":
                 peer_nid = str(data.get("peer_node_id") or "").strip()
@@ -3011,7 +3076,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 if not peer or int(peer.get("deleted") or 0) != 0:
                     raise ValueError("Выбранная нода кластера не найдена.")
                 if str(peer.get("role") or "exit") == "ru_relay":
-                    raise ValueError("Транзитный РФ-релей нельзя использовать как выход Байпас WG.")
+                    raise ValueError("Транзитный РФ-релей нельзя использовать как выход Байпаса.")
                 if str(peer.get("wg_mode") or "off") == "mesh_peer":
                     raise ValueError(
                         f"На ноде «{peer.get('name')}» уже включён каскад на другую ноду — избегаем петли маршрутизации."
@@ -3027,15 +3092,31 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                     peer_public_ip=str(peer.get("public_ip") or target_ip),
                     peer_country=str(peer.get("country_code") or ""),
                     role=role,
+                    node_country=local_cc,
+                    tcp_prober=ctx.peer_tcp_prober,
+                )
+            elif action == "set_failover_policy":
+                wg_state = set_bypass_failover_policy(
+                    ctx.state_dir,
+                    str(data.get("failover_policy") or ""),
+                    role=role,
+                    node_country=local_cc,
                 )
             elif action == "disable":
-                wg_state = disable_wg_tunnel(ctx.state_dir, role=role)
+                wg_state = disable_wg_tunnel(ctx.state_dir, role=role, node_country=local_cc)
             elif action == "check":
                 wg_state, _changed = check_wg_tunnel_health(
                     ctx.state_dir,
                     role=role,
+                    node_country=local_cc,
+                    db=self.server.db,
+                    local_node_id=self.server.local_node_id,
+                    explicit_manual_check=True,
                     trace_prober=ctx.warp_trace_prober,
+                    proxy_prober=ctx.proxy_trace_prober,
+                    tcp_prober=ctx.peer_tcp_prober,
                     netns_applier=ctx.warp_netns_applier,
+                    opera_applier=ctx.opera_applier,
                 )
             else:
                 self._send_json(400, {"ok": False, "error": "unknown_action"}, headers)
@@ -3056,11 +3137,11 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
             headers,
         )
 
-    def _ensure_local_wg_ready_for_wg_modes(self, has_wg_mode: bool, explicit_auto_warp: bool = False) -> None:
+    def _ensure_local_wg_ready_for_wg_modes(self, has_wg_mode: bool, explicit_auto_bypass: bool = False) -> None:
         """
-        If an admin assigns any group to `🟣 Байпас WG` (`wg`) on an exit node and clicks Save:
-          - If tunnel is still `"off"`, automatically register & bring up `warp_auto`!
-          - If tunnel was `"degraded"`, run `check_wg_tunnel_health` to self-heal before compiling `sniproxy.conf`!
+        If an admin assigns any group to `🟣 Байпас` (`wg`) on an exit node and clicks Save:
+          - If Bypass engine is still `"off"`, automatically enable `opera_auto` with `recommended_opera_region`!
+          - If Bypass engine was `"degraded"` / `"error"`, run `check_wg_tunnel_health` to self-heal!
         """
         if not has_wg_mode:
             return
@@ -3068,27 +3149,37 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         role = ctx.resolve_local_role()
         if role == "ru_relay":
             return
-        cur_wg = get_local_wg_state(ctx.state_dir, role=role)
+        local_cc = ctx.resolve_local_country()
+        cur_wg = get_local_wg_state(ctx.state_dir, role=role, node_country=local_cc)
         can_auto_provision = (
-            explicit_auto_warp
+            explicit_auto_bypass
+            or ctx.proxy_trace_prober is not None
+            or ctx.opera_applier is not None
             or ctx.warp_http_requester is not None
             or (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0)
         )
         if cur_wg["mode"] == "off" and can_auto_provision:
-            new_wg = enable_warp_tunnel(
+            new_wg = enable_opera_tunnel(
                 ctx.state_dir,
+                region="",
                 role=role,
-                http_requester=ctx.warp_http_requester,
-                trace_prober=ctx.warp_trace_prober,
-                netns_applier=ctx.warp_netns_applier,
+                node_country=local_cc,
+                opera_applier=ctx.opera_applier,
+                proxy_prober=ctx.proxy_trace_prober,
             )
             self._sync_local_wg_telemetry_to_db(new_wg)
-        elif cur_wg["mode"] != "off" and cur_wg["status"] != "active":
+        elif cur_wg["mode"] != "off" and cur_wg["status"] not in ("active", "failover_peer"):
             healed_wg, _ = check_wg_tunnel_health(
                 ctx.state_dir,
                 role=role,
+                node_country=local_cc,
+                db=self.server.db,
+                local_node_id=self.server.local_node_id,
                 trace_prober=ctx.warp_trace_prober,
+                proxy_prober=ctx.proxy_trace_prober,
+                tcp_prober=ctx.peer_tcp_prober,
                 netns_applier=ctx.warp_netns_applier,
+                opera_applier=ctx.opera_applier,
             )
             self._sync_local_wg_telemetry_to_db(healed_wg)
 
@@ -3107,7 +3198,8 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 self.server.db.set_node_dns_modes(local_nid, norm_modes)
                 all_local_modes = self.server.db.get_node_dns_modes(local_nid)
                 wants_wg = any(v == "wg" for v in norm_modes.values()) or any(v == "wg" for v in all_local_modes.values())
-                self._ensure_local_wg_ready_for_wg_modes(wants_wg, explicit_auto_warp=bool(data.get("auto_enable_warp")))
+                explicit_auto = bool(data.get("auto_enable_bypass") or data.get("auto_enable_warp"))
+                self._ensure_local_wg_ready_for_wg_modes(wants_wg, explicit_auto_bypass=explicit_auto)
                 ctx.reconcile_local_routing(defer_main_sniproxy_restart=True)
                 self._trigger_post_admin_sync()
                 self._send_json(200, {"ok": True, "overview": self._build_admin_overview()}, headers)
@@ -3642,7 +3734,7 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
                 return
             assert user is not None
             healthy = self.server.db.get_healthy_nodes(local_node_id=self.server.local_node_id)
-            docs = build_xray_json_subscription(user, healthy)
+            docs = build_xray_json_subscription(user, healthy, db=self.server.db)
             self._send_json(200, docs, extra_headers=self._sub_headers(user))
             return
 
@@ -3879,9 +3971,13 @@ class MeshAPIServer:
         agh_api_base_url: str = "http://127.0.0.1:3000",
         agh_config_path: Path | None = None,
         sniproxy_conf_path: Path | None = None,
+        xui_db_path: Path | None = None,
         warp_http_requester: Any | None = None,
         warp_trace_prober: Any | None = None,
         warp_netns_applier: Any | None = None,
+        opera_applier: Any | None = None,
+        proxy_trace_prober: Any | None = None,
+        peer_tcp_prober: Any | None = None,
     ) -> None:
         self.db = db
         self.local_node_id = local_node_id
@@ -3907,9 +4003,13 @@ class MeshAPIServer:
             agh_api_base_url=agh_api_base_url,
             agh_config_path=agh_config_path,
             sniproxy_conf_path=sniproxy_conf_path,
+            xui_db_path=xui_db_path,
             warp_http_requester=warp_http_requester,
             warp_trace_prober=warp_trace_prober,
             warp_netns_applier=warp_netns_applier,
+            opera_applier=opera_applier,
+            proxy_trace_prober=proxy_trace_prober,
+            peer_tcp_prober=peer_tcp_prober,
         )
 
         self._servers: list[_MeshHTTPServer] = []

@@ -19,13 +19,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
+from typing import Any
 import urllib.parse
 import uuid
 
@@ -476,6 +481,16 @@ def cmd_gen_keys(_: argparse.Namespace) -> int:
     return 0
 
 
+COMBAIN_BYPASS_OUTBOUND_TAG = "combain-bypass"
+COMBAIN_BYPASS_SOCKS_HOST = "127.0.0.1"
+COMBAIN_BYPASS_SOCKS_PORT = 14445
+MANAGED_XRAY_RULE_TAGS: tuple[str, ...] = (
+    "combain_quic_block",
+    "combain_telemetry_block",
+    "combain_bypass_exc",
+    "combain_bypass_wg",
+)
+
 DEFAULT_XRAY_TEMPLATE = {
     "api": {
         "services": ["HandlerService", "LoggerService", "StatsService", "RoutingService"],
@@ -513,6 +528,18 @@ DEFAULT_XRAY_TEMPLATE = {
             },
             "tag": "direct",
         },
+        {
+            "protocol": "socks",
+            "settings": {
+                "servers": [
+                    {
+                        "address": COMBAIN_BYPASS_SOCKS_HOST,
+                        "port": COMBAIN_BYPASS_SOCKS_PORT,
+                    }
+                ]
+            },
+            "tag": COMBAIN_BYPASS_OUTBOUND_TAG,
+        },
         {"protocol": "blackhole", "settings": {}, "tag": "blocked"},
     ],
     "policy": {
@@ -528,8 +555,8 @@ DEFAULT_XRAY_TEMPLATE = {
         "domainStrategy": "AsIs",
         "rules": [
             {"inboundTag": ["api"], "outboundTag": "api", "type": "field"},
+            {"network": "udp", "outboundTag": "blocked", "port": "443", "ruleTag": "combain_quic_block", "type": "field"},
             {"ip": ["geoip:private"], "outboundTag": "blocked", "type": "field"},
-            {"network": "udp", "outboundTag": "blocked", "port": "443", "type": "field"},
             {"outboundTag": "blocked", "protocol": ["bittorrent"], "type": "field"},
         ],
     },
@@ -537,8 +564,182 @@ DEFAULT_XRAY_TEMPLATE = {
 }
 
 
-def ensure_fast_ipv4_xray_template(conn: sqlite3.Connection) -> None:
-    """Включает быстрый IPv4 DNS (1.1.1.1/8.8.8.8), UseIPv4 на freedom outbound и блокировку QUIC (udp:443)."""
+def _normalize_xray_template_dict(
+    tpl: dict[str, Any] | None,
+    *,
+    wg_domains: list[str] | None = None,
+    wg_exception_domains: list[str] | None = None,
+    active_geo_domains: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """
+    Normalize `xrayTemplateConfig` with:
+      - Fast IPv4 DNS (`1.1.1.1`, `8.8.8.8`) & `UseIPv4` on `freedom` (`direct` stays `outbounds[0]`!)
+      - Persistent `"combain-bypass"` local SOCKS5 outbound (`127.0.0.1:14445`)
+      - Deterministic top-of-table Combain routing rules:
+          1) `api` -> `api`
+          2) `udp:443` -> `blocked` (`combain_quic_block`, forces QUIC clients onto TCP :443 for SNI + bypass)
+          3) `ru_telemetry_block \\ active_geo` -> `blocked` (`combain_telemetry_block`)
+          4) `tcp` + `wg_exception_domains` -> `direct` (`combain_bypass_exc`)
+          5) `tcp` + `wg_domains` -> `combain-bypass` (`combain_bypass_wg`)
+          6) remaining rules (`geoip:private -> blocked`, `bittorrent -> blocked`, custom rules)
+    Returns `(updated_tpl, managed_dynamic_rules)`.
+    """
+    doc = json.loads(json.dumps(tpl if isinstance(tpl, dict) and tpl else DEFAULT_XRAY_TEMPLATE))
+    doc["dns"] = {
+        "servers": ["1.1.1.1", "8.8.8.8"],
+        "queryStrategy": "UseIPv4",
+    }
+
+    raw_outbounds = doc.get("outbounds")
+    outbounds: list[dict[str, Any]] = [ob for ob in raw_outbounds if isinstance(ob, dict)] if isinstance(raw_outbounds, list) else []
+    bypass_ob = {
+        "protocol": "socks",
+        "settings": {
+            "servers": [
+                {
+                    "address": COMBAIN_BYPASS_SOCKS_HOST,
+                    "port": COMBAIN_BYPASS_SOCKS_PORT,
+                }
+            ]
+        },
+        "tag": COMBAIN_BYPASS_OUTBOUND_TAG,
+    }
+
+    has_direct = False
+    replaced_bypass = False
+    has_blocked = False
+    cleaned_outbounds: list[dict[str, Any]] = []
+    for ob in outbounds:
+        tag = str(ob.get("tag") or "")
+        if ob.get("protocol") == "freedom":
+            has_direct = True
+            ob.pop("targetStrategy", None)
+            settings = ob.get("settings")
+            if isinstance(settings, dict):
+                settings.pop("domainStrategy", None)
+                settings.pop("targetStrategy", None)
+            stream = ob.setdefault("streamSettings", {})
+            if not isinstance(stream, dict):
+                stream = {}
+                ob["streamSettings"] = stream
+            sockopt = stream.setdefault("sockopt", {})
+            if not isinstance(sockopt, dict):
+                sockopt = {}
+                stream["sockopt"] = sockopt
+            sockopt["domainStrategy"] = "UseIPv4"
+            sockopt["tcpFastOpen"] = True
+            cleaned_outbounds.append(ob)
+        elif tag == COMBAIN_BYPASS_OUTBOUND_TAG:
+            cleaned_outbounds.append(dict(bypass_ob))
+            replaced_bypass = True
+        else:
+            if tag == "blocked" or ob.get("protocol") == "blackhole":
+                has_blocked = True
+            cleaned_outbounds.append(ob)
+
+    if not has_direct:
+        cleaned_outbounds.insert(0, json.loads(json.dumps(DEFAULT_XRAY_TEMPLATE["outbounds"][0])))
+    if not replaced_bypass:
+        # Insert right after `direct` (`outbounds[0]`) so `direct` always remains the default outbound!
+        cleaned_outbounds.insert(1, dict(bypass_ob))
+    if not has_blocked:
+        cleaned_outbounds.append({"protocol": "blackhole", "settings": {}, "tag": "blocked"})
+    doc["outbounds"] = cleaned_outbounds
+
+    routing = doc.get("routing")
+    if not isinstance(routing, dict):
+        routing = {"domainStrategy": "AsIs", "rules": []}
+    routing.setdefault("domainStrategy", "AsIs")
+    raw_rules = routing.get("rules")
+    existing_rules: list[dict[str, Any]] = [r for r in raw_rules if isinstance(r, dict)] if isinstance(raw_rules, list) else []
+
+    api_rules: list[dict[str, Any]] = []
+    other_rules: list[dict[str, Any]] = []
+    for r in existing_rules:
+        r_tag = str(r.get("ruleTag") or "")
+        if r_tag in MANAGED_XRAY_RULE_TAGS:
+            continue
+        # Strip legacy untaggedudp:443 block so we place canonical `combain_quic_block` at top
+        if (
+            r.get("network") == "udp"
+            and str(r.get("port", "")) == "443"
+            and r.get("outboundTag") in ("blocked", "block")
+        ):
+            continue
+        if r.get("inboundTag") == ["api"] and r.get("outboundTag") == "api":
+            api_rules.append(r)
+        else:
+            other_rules.append(r)
+
+    if not api_rules:
+        api_rules.append({"type": "field", "inboundTag": ["api"], "outboundTag": "api"})
+
+    has_private_block = any(r.get("ip") == ["geoip:private"] for r in other_rules)
+    if not has_private_block:
+        other_rules.insert(0, {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"})
+
+    quic_rule: dict[str, Any] = {
+        "type": "field",
+        "ruleTag": "combain_quic_block",
+        "network": "udp",
+        "port": "443",
+        "outboundTag": "blocked",
+    }
+
+    active_geo_set = {
+        d.strip().lower().lstrip(".")
+        for d in (active_geo_domains or [])
+        if d and d.strip()
+    }
+    clean_wg = [d.strip().lower().lstrip(".") for d in (wg_domains or []) if d and d.strip()]
+    active_geo_set.update(clean_wg)
+    clean_exc = [d.strip().lower().lstrip(".") for d in (wg_exception_domains or []) if d and d.strip()]
+
+    dynamic_rules: list[dict[str, Any]] = []
+    telemetry_doms = [d for d in load_ru_telemetry_block_domains() if d not in active_geo_set]
+    if telemetry_doms:
+        dynamic_rules.append(
+            {
+                "type": "field",
+                "ruleTag": "combain_telemetry_block",
+                "domain": [f"domain:{d}" for d in telemetry_doms],
+                "outboundTag": "blocked",
+            }
+        )
+    if clean_exc and clean_wg:
+        dynamic_rules.append(
+            {
+                "type": "field",
+                "ruleTag": "combain_bypass_exc",
+                "network": "tcp",
+                "domain": [f"domain:{d}" for d in clean_exc],
+                "outboundTag": "direct",
+            }
+        )
+    if clean_wg:
+        dynamic_rules.append(
+            {
+                "type": "field",
+                "ruleTag": "combain_bypass_wg",
+                "network": "tcp",
+                "domain": [f"domain:{d}" for d in clean_wg],
+                "outboundTag": COMBAIN_BYPASS_OUTBOUND_TAG,
+            }
+        )
+
+    routing["rules"] = [*api_rules, quic_rule, *dynamic_rules, *other_rules]
+    doc["routing"] = routing
+    return doc, [quic_rule, *dynamic_rules]
+
+
+def ensure_fast_ipv4_xray_template(
+    conn: sqlite3.Connection,
+    *,
+    wg_domains: list[str] | None = None,
+    wg_exception_domains: list[str] | None = None,
+    active_geo_domains: list[str] | None = None,
+) -> None:
+    """Включает быстрый IPv4 DNS, `combain-bypass` SOCKS5 (127.0.0.1:14445), блок QUIC (udp:443) и серверные правила Байпаса."""
     row = conn.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchone()
     tpl = None
     if row and row[0]:
@@ -548,52 +749,125 @@ def ensure_fast_ipv4_xray_template(conn: sqlite3.Connection) -> None:
                 tpl = parsed
         except Exception:
             tpl = None
-    if not tpl:
-        tpl = json.loads(json.dumps(DEFAULT_XRAY_TEMPLATE))
-
-    tpl["dns"] = {
-        "servers": ["1.1.1.1", "8.8.8.8"],
-        "queryStrategy": "UseIPv4",
-    }
-    outbounds = tpl.get("outbounds")
-    if isinstance(outbounds, list):
-        for ob in outbounds:
-            if isinstance(ob, dict) and ob.get("protocol") == "freedom":
-                ob.pop("targetStrategy", None)
-                settings = ob.get("settings")
-                if isinstance(settings, dict):
-                    settings.pop("domainStrategy", None)
-                    settings.pop("targetStrategy", None)
-                stream = ob.setdefault("streamSettings", {})
-                if not isinstance(stream, dict):
-                    stream = {}
-                    ob["streamSettings"] = stream
-                sockopt = stream.setdefault("sockopt", {})
-                if not isinstance(sockopt, dict):
-                    sockopt = {}
-                    stream["sockopt"] = sockopt
-                sockopt["domainStrategy"] = "UseIPv4"
-                sockopt["tcpFastOpen"] = True
-
-    routing = tpl.setdefault("routing", {})
-    if not isinstance(routing, dict):
-        routing = {"domainStrategy": "AsIs", "rules": []}
-        tpl["routing"] = routing
-    rules = routing.setdefault("rules", [])
-    if not isinstance(rules, list):
-        rules = []
-        routing["rules"] = rules
-    has_quic_block = any(
-        isinstance(r, dict)
-        and r.get("network") == "udp"
-        and str(r.get("port", "")) == "443"
-        and r.get("outboundTag") == "blocked"
-        for r in rules
+    norm_doc, _ = _normalize_xray_template_dict(
+        tpl,
+        wg_domains=wg_domains,
+        wg_exception_domains=wg_exception_domains,
+        active_geo_domains=active_geo_domains,
     )
-    if not has_quic_block:
-        rules.append({"type": "field", "network": "udp", "port": "443", "outboundTag": "blocked"})
+    upsert_setting(conn, "xrayTemplateConfig", json.dumps(norm_doc, indent=2))
 
-    upsert_setting(conn, "xrayTemplateConfig", json.dumps(tpl, indent=2))
+
+def sync_xray_bypass_routing(
+    xui_db_path: Path,
+    *,
+    wg_domains: list[str],
+    wg_exception_domains: list[str] | None = None,
+    active_geo_domains: list[str] | None = None,
+    apply_live: bool = True,
+) -> dict[str, Any]:
+    """
+    Idempotently sync `combain-bypass` (`127.0.0.1:14445`) and server-side routing rules
+    (`ru_telemetry_block`, `wg_exception_domains`, `wg_domains`) into `/etc/x-ui/x-ui.db`.
+    When changed on Linux, attempts zero-drop gRPC `RoutingService` update (`127.0.0.1:62789`)
+    first, falling back to respawning `xray` inside `combain-3xui` only if needed.
+    """
+    if not xui_db_path.is_file():
+        return {"updated": False, "reloaded": "db_missing"}
+
+    conn = sqlite3.connect(str(xui_db_path), timeout=10.0)
+    try:
+        ensure_schema(conn)
+        row = conn.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchone()
+        old_raw = str(row[0]) if row and row[0] else ""
+        old_tpl: dict[str, Any] | None = None
+        if old_raw:
+            try:
+                parsed = json.loads(old_raw)
+                if isinstance(parsed, dict):
+                    old_tpl = parsed
+            except Exception:
+                old_tpl = None
+
+        norm_doc, managed_rules = _normalize_xray_template_dict(
+            old_tpl,
+            wg_domains=wg_domains,
+            wg_exception_domains=wg_exception_domains,
+            active_geo_domains=active_geo_domains,
+        )
+        new_raw = json.dumps(norm_doc, indent=2)
+        if hashlib.sha256(new_raw.encode("utf-8")).hexdigest() == hashlib.sha256(old_raw.encode("utf-8")).hexdigest():
+            return {"updated": False, "reloaded": "unchanged"}
+
+        with conn:
+            upsert_setting(conn, "xrayTemplateConfig", new_raw)
+    finally:
+        conn.close()
+
+    reloaded_mode = "db_only"
+    is_linux_root = sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0
+    if apply_live and is_linux_root and shutil.which("docker"):
+        reloaded_mode = _reload_live_xray_rules_linux(managed_rules)
+
+    return {"updated": True, "reloaded": reloaded_mode}
+
+
+def _reload_live_xray_rules_linux(managed_rules: list[dict[str, Any]]) -> str:
+    """Apply updated routing rules to running `combain-3xui` with zero-drop gRPC API or child-process respawn."""
+    try:
+        ps_chk = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if "combain-3xui" not in (ps_chk.stdout or "").splitlines():
+            return "container_stopped"
+
+        # Check if running Xray config already has `combain-bypass` outbound loaded
+        has_ob = subprocess.run(
+            ["docker", "exec", "combain-3xui", "sh", "-c", "grep -q 'combain-bypass' /app/bin/config.json 2>/dev/null"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if has_ob.returncode == 0:
+            rules_payload = json.dumps({"routing": {"rules": managed_rules}})
+            rm_tags = " ".join(MANAGED_XRAY_RULE_TAGS)
+            grpc_cmd = (
+                "XBIN=$(ls /app/bin/xray-linux-* 2>/dev/null | head -n 1); "
+                "if [ -z \"$XBIN\" ]; then exit 1; fi; "
+                f"for t in {rm_tags}; do \"$XBIN\" api rmrules --server=127.0.0.1:62789 \"$t\" >/dev/null 2>&1 || true; done; "
+                "TMPF=/tmp/combain_xray_rules.json; "
+                "cat > \"$TMPF\" && \"$XBIN\" api adrules --server=127.0.0.1:62789 --append=false \"$TMPF\" >/dev/null 2>&1; "
+                "RC=$?; rm -f \"$TMPF\"; exit $RC"
+            )
+            grpc_res = subprocess.run(
+                ["docker", "exec", "-i", "combain-3xui", "sh", "-c", grpc_cmd],
+                input=rules_payload,
+                text=True,
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            if grpc_res.returncode == 0:
+                return "grpc_live"
+
+        # Fallback: terminate child `xray-linux-*` so 3x-ui supervisor regenerates config.json from x-ui.db in <2s
+        respawn = subprocess.run(
+            ["docker", "exec", "combain-3xui", "sh", "-c", "pkill -TERM -f '/app/bin/xray-linux' || killall xray 2>/dev/null"],
+            capture_output=True,
+            timeout=6,
+            check=False,
+        )
+        if respawn.returncode == 0:
+            return "xray_respawn"
+
+        subprocess.run(["docker", "restart", "combain-3xui"], capture_output=True, timeout=15, check=False)
+        return "container_restart"
+    except Exception:
+        return "reload_error"
 
 
 def cmd_init_all(args: argparse.Namespace) -> int:
@@ -1287,7 +1561,48 @@ def build_ru_bypass_routing_rules(exclude_domains: list[str] | None = None) -> l
     return rules
 
 
-def _wrap_client_xray_doc(remark: str, proxy_outbound: dict) -> dict:
+def _discover_active_geo_exclusions(args: argparse.Namespace | None = None) -> list[str]:
+    """Discover active `proxy`/`wg` domains from `mesh.db` (if present) or `geo_domains.list` so client JSON won't block `ifconfig.me` or bypass `2ip.ru`."""
+    candidates: list[Path] = []
+    out_path = getattr(args, "out", None) if args is not None else None
+    if isinstance(out_path, Path):
+        # `out` is typically `<STATE_DIR>/nginx/conf.d/sub_payload.b64`
+        for parent in out_path.parents:
+            candidates.append(parent / "mesh.db")
+            candidates.append(parent / "mesh" / "mesh.db")
+    for db_cand in candidates:
+        if db_cand.is_file():
+            try:
+                repo_root = Path(__file__).resolve().parents[2]
+                if str(repo_root) not in sys.path:
+                    sys.path.insert(0, str(repo_root))
+                from scripts.mesh.mesh_db import MeshDB  # type: ignore
+
+                with MeshDB(db_cand) as mdb:
+                    nid = mdb.get_meta("local_node_id", "")
+                    comp = mdb.compile_effective_node_routing(nid, wg_tunnel_active=True)
+                    return list(comp.get("all_rewritten_domains") or [])
+            except Exception:
+                break
+
+    geo_preset = Path(__file__).resolve().parents[2] / "config" / "presets" / "geo_domains.list"
+    fallback: list[str] = []
+    if geo_preset.is_file():
+        try:
+            for raw in geo_preset.read_text(encoding="utf-8").splitlines():
+                dom = raw.split("#", 1)[0].strip().lower()
+                if dom:
+                    fallback.append(dom)
+        except OSError:
+            pass
+    return fallback
+
+
+def _wrap_client_xray_doc(
+    remark: str,
+    proxy_outbound: dict,
+    exclude_domains: list[str] | None = None,
+) -> dict:
     """Собирает полный клиентский JSON-конфиг Xray (формат 3x-ui /json/ для v2RayTun, v2rayNG, Happ)."""
     sniffing_cfg = {
         "enabled": True,
@@ -1328,14 +1643,17 @@ def _wrap_client_xray_doc(remark: str, proxy_outbound: dict) -> dict:
             "domainStrategy": "AsIs",
             "rules": [
                 {"type": "field", "network": "udp", "port": "443", "outboundTag": "block"},
-                *build_ru_bypass_routing_rules(),
+                *build_ru_bypass_routing_rules(exclude_domains=exclude_domains),
                 {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
             ],
         },
     }
 
 
-def _parse_external_vless_to_doc(uri: str) -> dict | None:
+def _parse_external_vless_to_doc(
+    uri: str,
+    exclude_domains: list[str] | None = None,
+) -> dict | None:
     """Конвертирует внешнюю vless:// ссылку (из extra_sub_links.list) в клиентский JSON с анти-ТСПУ finalmask."""
     if not uri.startswith("vless://"):
         return None
@@ -1404,7 +1722,7 @@ def _parse_external_vless_to_doc(uri: str) -> dict | None:
             "settings": {"vnext": [{"address": parsed.hostname, "port": port, "users": [user_obj]}]},
             "streamSettings": stream,
         }
-        return _wrap_client_xray_doc(remark, ob)
+        return _wrap_client_xray_doc(remark, ob, exclude_domains=exclude_domains)
     except Exception:
         return None
 
@@ -1412,6 +1730,10 @@ def _parse_external_vless_to_doc(uri: str) -> dict | None:
 def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     """Строит массив клиентских JSON-конфигов Xray со встроенной TCP 1-1 фрагментацией (аналог zapret)."""
     flag = country_to_flag(getattr(args, "country", ""))
+    active_exclusions = _discover_active_geo_exclusions(args)
+
+    def _wrap_with_excl(rem: str, ob: dict) -> dict:
+        return _wrap_client_xray_doc(rem, ob, exclude_domains=active_exclusions)
 
     def _tag(base_name: str) -> str:
         if args.base_domain:
@@ -1426,7 +1748,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     # 1. Опциональный Combain-VLESS-TLS (если задан внешний порт > 0)
     if args.base_domain and direct_tls_port > 0:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-VLESS-TLS"),
                 {
                     "tag": "proxy",
@@ -1463,7 +1785,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     # 2. Опциональный Combain-Reality (если задан внешний порт > 0)
     if direct_reality_port > 0:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-Reality"),
                 {
                     "tag": "proxy",
@@ -1504,7 +1826,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     # 3. Combain-Direct-XHTTP (stream-one h2 + xPaddingBytes + браузерные заголовки + xmux ротация + VLESS Encryption + 10-25B SNI split)
     if args.base_domain and args.ya_xhttp_path:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-Direct-XHTTP"),
                 {
                     "tag": "proxy",
@@ -1543,7 +1865,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     # 4. Combain-Direct-WS (WebSocket HTTP/1.1 + браузерные заголовки + VLESS Encryption + 10-25B SNI split)
     if args.base_domain and args.ya_ws_path:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-Direct-WS"),
                 {
                     "tag": "proxy",
@@ -1580,7 +1902,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     srv_ipv6 = (getattr(args, "server_ipv6", "") or "").strip()
     if args.base_domain and srv_ipv6 and args.ya_xhttp_path:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-Direct-XHTTP-IPv6"),
                 {
                     "tag": "proxy",
@@ -1617,7 +1939,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
         )
     if args.base_domain and srv_ipv6 and args.ya_ws_path:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Combain-Direct-WS-IPv6"),
                 {
                     "tag": "proxy",
@@ -1653,7 +1975,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
     # 5. Yandex Cloud CDN (если задан)
     if args.ya_cdn_domain and args.ya_ws_path:
         docs.append(
-            _wrap_client_xray_doc(
+            _wrap_with_excl(
                 _tag("Yandex-CDN-WS"),
                 {
                     "tag": "proxy",
@@ -1689,7 +2011,7 @@ def _build_xray_json_configs(args: argparse.Namespace) -> list[dict]:
         for raw_line in args.extra_links_file.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if line and not line.startswith("#"):
-                ext_doc = _parse_external_vless_to_doc(line)
+                ext_doc = _parse_external_vless_to_doc(line, exclude_domains=active_exclusions)
                 if ext_doc:
                     docs.append(ext_doc)
 

@@ -237,17 +237,29 @@ from pathlib import Path
 proj_root, state_dir, db_file, role = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
 sys.path.insert(0, str(proj_root))
 from scripts.mesh.mesh_db import MeshDB
-from scripts.py_helpers.warp_manager import get_local_wg_state, render_sniproxy_warp_conf
+from scripts.py_helpers.warp_manager import (
+    _write_secret_file,
+    build_sni_bridge_config,
+    get_local_wg_state,
+    render_sniproxy_warp_conf,
+    resolve_wg_upstream_target,
+)
 with MeshDB(db_file) as db:
     db.ensure_default_dns_rules(state_dir=state_dir)
     nid = db.get_meta("local_node_id", "")
-    wg_st = get_local_wg_state(state_dir, role=role)
-    wg_act = wg_st["mode"] != "off" and wg_st["status"] == "active"
+    node = db.get_node(nid) if nid else None
+    node_cc = str((node or {}).get("country_code") or "")
+    wg_st = get_local_wg_state(state_dir, role=role, node_country=node_cc)
+    wg_act = wg_st["mode"] != "off" and wg_st["status"] in ("active", "failover_peer")
     comp = db.compile_effective_node_routing(nid, wg_tunnel_active=wg_act)
+    cfg_wg_doms = comp["wg_domains"] if wg_act else db.compile_effective_node_routing(nid, wg_tunnel_active=True)["wg_domains"]
     warp_dir = state_dir / "warp"
     warp_dir.mkdir(parents=True, exist_ok=True)
-    wg_target = str(wg_st.get("endpoint") or "10.200.99.2:14443") if wg_st["mode"] == "mesh_peer" else "10.200.99.2:14443"
-    (warp_dir / "sniproxy-warp.conf").write_text(render_sniproxy_warp_conf(comp["wg_domains"] if wg_st["mode"] != "mesh_peer" else []), encoding="utf-8")
+    wg_target = resolve_wg_upstream_target(state_dir, wg_st)
+    bridge_cfg = build_sni_bridge_config(state_dir, wg_local=wg_st, allowed_domains=cfg_wg_doms)
+    _write_secret_file(warp_dir / "sni_bridge.json", json.dumps(bridge_cfg, indent=2, ensure_ascii=False) + "\n")
+    use_warp_sni = wg_st["status"] == "active" and wg_st["mode"] in ("warp_auto", "custom_wg")
+    (warp_dir / "sniproxy-warp.conf").write_text(render_sniproxy_warp_conf(comp["wg_domains"] if use_warp_sni else []), encoding="utf-8")
     print(json.dumps({"wg": comp["wg_domains"], "proxy": comp["proxy_domains"], "wg_target": wg_target}))
 PYEOF
 )"

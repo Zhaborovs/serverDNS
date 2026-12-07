@@ -158,7 +158,7 @@ mod_service_health_status() {
     echo -e " Версия кода: ${GREEN}${ver}${NC}  |  IPv4: ${GREEN}${SERVER_IP:-?}${NC}  |  IPv6: ${GREEN}${SERVER_IPV6:-нет}${NC}  |  Страна: ${GREEN}${SERVER_COUNTRY:-?}${NC}"
     echo ""
     echo " Системные службы:"
-    for svc in sniproxy AdGuardHome combain-mesh wg-quick@wg-mesh0 awg-quick@awg0; do
+    for svc in sniproxy AdGuardHome combain-mesh combain-sni-bridge combain-opera-proxy wg-quick@wg-mesh0 awg-quick@awg0; do
         local st
         st="$(systemctl is-active "$svc" 2>/dev/null || echo 'inactive')"
         printf "   %-22s : %s\n" "$svc" "$st"
