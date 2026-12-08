@@ -25,8 +25,12 @@ Architecture:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import csv
 import hashlib
+import inspect
+import io
 import ipaddress
 import json
 import os
@@ -752,6 +756,11 @@ def get_local_wg_state(
 
     saved_region = str(saved.get("opera_region") or "").strip().upper()
     opera_region = saved_region if saved_region in VALID_OPERA_REGIONS else rec_region
+    raw_opera_override = str(saved.get("opera_server_override") or "").strip()
+    try:
+        opera_server_override = validate_opera_server_override(raw_opera_override) if raw_opera_override else ""
+    except ValueError:
+        opera_server_override = ""
 
     saved_policy = str(saved.get("failover_policy") or "").strip().lower()
     failover_policy = (
@@ -789,6 +798,7 @@ def get_local_wg_state(
         "exit_ip": str(saved.get("exit_ip") or ""),
         "exit_country": str(saved.get("exit_country") or ""),
         "opera_region": opera_region,
+        "opera_server_override": opera_server_override,
         "recommended_opera_region": rec_region,
         "warp_plus": bool(profile.get("warp_plus") or saved.get("warp_plus")) if mode == "warp_auto" else False,
         "endpoint": endpoint,
@@ -1023,18 +1033,305 @@ def _ensure_opera_proxy_binary_linux() -> Path:
     return dst
 
 
-def _bring_up_opera_proxy_linux(_state_dir: Path, region: str) -> None:
-    """Install/update `combain-opera-proxy.service` (`DynamicUser=yes`, `/run/combain-opera`) and wait for `127.0.0.1:14080`."""
+_OPERA_HOST_RE = re.compile(r"^[a-z0-9-]{1,32}\.sec-tunnel\.com$", re.IGNORECASE)
+
+
+def validate_opera_server_override(raw_override: str) -> str:
+    """
+    Validate and normalize an optional manual Opera upstream server address (`""` / `"auto"` -> `""`,
+    or public `<ip>:<port>` / `<sub.sec-tunnel.com>:<port>`). Rejects private/loopback IPs and CLI flag injection.
+    """
+    val = (raw_override or "").strip()
+    if not val or val.lower() == "auto":
+        return ""
+    if any(ch.isspace() for ch in val) or val.startswith("-") or "/" in val or "@" in val:
+        raise ValueError("Некорректный адрес сервера Opera (ожидается публичный IP:порт).")
+
+    parsed = urllib.parse.urlsplit(f"//{val}")
+    host = (parsed.hostname or "").strip()
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ValueError("Некорректный порт сервера Opera.") from exc
+    if not host or not (1 <= int(port) <= 65535):
+        raise ValueError("Некорректный адрес или порт сервера Opera.")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or not ip_obj.is_global
+        ):
+            raise ValueError(f"Адрес {ip_obj.compressed} не является публичным внешним сервером Opera.")
+        return f"[{ip_obj.compressed}]:{port}" if ip_obj.version == 6 else f"{ip_obj.compressed}:{port}"
+    except ValueError as exc:
+        if "не является публичным" in str(exc):
+            raise
+        if not _OPERA_HOST_RE.match(host):
+            raise ValueError("Разрешены только публичные IP-адреса или узлы *.sec-tunnel.com.") from exc
+        return f"{host.lower()}:{port}"
+
+
+def parse_opera_proxy_list_output(raw_output: str, default_region: str = "EU") -> list[dict[str, Any]]:
+    """
+    Parse CSV rows from `opera-proxy -country <REG> -list-proxies` while strictly discarding
+    any `Proxy login` / `Proxy password` / `Proxy-Authorization` credential header lines.
+    """
+    lines = (raw_output or "").splitlines()
+    csv_start_idx = -1
+    for idx, line in enumerate(lines):
+        low = line.strip().lower()
+        if not low or low.startswith(("proxy login", "proxy password", "proxy-authorization")):
+            continue
+        cols = [c.strip() for c in low.split(",")]
+        if "ip_address" in cols and "port" in cols:
+            csv_start_idx = idx
+            break
+    if csv_start_idx < 0:
+        return []
+
+    clean_default_reg = (default_region or "EU").strip().upper()
+    if clean_default_reg not in VALID_OPERA_REGIONS:
+        clean_default_reg = "EU"
+
+    csv_body = "\n".join(ln for ln in lines[csv_start_idx:] if ln.strip())
+    reader = csv.DictReader(io.StringIO(csv_body))
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        norm_row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        raw_ip = norm_row.get("ip_address", "")
+        raw_port = norm_row.get("port", "") or "443"
+        if not raw_ip:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if not ip_obj.is_global:
+                continue
+            port = int(raw_port)
+            if not (1 <= port <= 65535):
+                continue
+        except ValueError:
+            continue
+
+        ip_str = ip_obj.compressed
+        addr = f"[{ip_str}]:{port}" if ip_obj.version == 6 else f"{ip_str}:{port}"
+        if addr in seen:
+            continue
+        seen.add(addr)
+
+        reg = (norm_row.get("country_code") or clean_default_reg).strip().upper()
+        host = (norm_row.get("host") or "").strip().lower()
+        if not host:
+            host = f"{reg.lower()}{len(entries)}.sec-tunnel.com"
+        entries.append(
+            {
+                "region": reg,
+                "country_name": norm_row.get("country_name") or reg,
+                "host": host,
+                "ip": ip_str,
+                "port": port,
+                "address": addr,
+            }
+        )
+    return entries
+
+
+def _run_opera_list_proxies_linux(region: str, timeout_sec: float = 18.0) -> str:
+    """Query SurfEasy/Opera proxy catalog for `region` (`AM`|`EU`|`AS`) without binding any local port."""
     clean_reg = region if region in VALID_OPERA_REGIONS else "EU"
     bin_path = _ensure_opera_proxy_binary_linux()
+    proc = subprocess.run(
+        [
+            str(bin_path),
+            "-country",
+            clean_reg,
+            "-list-proxies",
+            "-discover-repeat",
+            "2",
+            "-timeout",
+            "10s",
+            "-init-retries",
+            "2",
+            "-init-retry-interval",
+            "1s",
+            "-bootstrap-dns",
+            "https://1.1.1.1/dns-query,https://8.8.8.8/dns-query",
+            "-verbosity",
+            "60",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_tail = ((proc.stderr or "").strip() or "код ошибки " + str(proc.returncode)).splitlines()[-1]
+        raise RuntimeError(f"Не удалось получить список серверов Opera ({clean_reg}): {err_tail}")
+    return proc.stdout or ""
+
+
+def _measure_tcp_ping_ms(ip: str, port: int, timeout_sec: float = 2.2) -> int | None:
+    """Measure pure TCP handshake RTT (`SYN -> SYN-ACK`) in integer milliseconds from this VPS."""
+    best_ms: float | None = None
+    for attempt in range(2):
+        t_limit = timeout_sec if attempt == 0 else min(timeout_sec, 1.2)
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((ip, int(port)), timeout=t_limit):
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        except OSError:
+            if attempt == 0:
+                return None
+            break
+        best_ms = elapsed_ms if best_ms is None else min(best_ms, elapsed_ms)
+        if elapsed_ms > 280.0:
+            break
+    if best_ms is None:
+        return None
+    return max(1, int(round(best_ms)))
+
+
+def discover_opera_servers(
+    state_dir: Path,
+    *,
+    region: str = "",
+    role: str = "exit",
+    node_country: str = "",
+    list_runner: Callable[[str], str] | None = None,
+    ping_prober: Callable[[str, int], int | None] | None = None,
+) -> dict[str, Any]:
+    """
+    Discover available Opera upstream proxy servers for `region` (`AM`|`EU`|`AS`), measure parallel
+    TCP ping (`ms`) from this server, and return them sorted ascending by latency (fastest first).
+    """
+    cur = get_local_wg_state(state_dir, role=role, node_country=node_country)
+    clean_reg = (region or "").strip().upper() or cur["opera_region"] or cur["recommended_opera_region"]
+    if clean_reg not in VALID_OPERA_REGIONS:
+        raise ValueError(f"Недопустимый регион Opera {region!r} (ожидается AM, EU или AS).")
+
+    runner = list_runner or (_run_opera_list_proxies_linux if _is_linux_root_runtime() else None)
+    if runner is None:
+        raw_out = ""
+    else:
+        raw_out = runner(clean_reg)
+
+    base_entries = parse_opera_proxy_list_output(raw_out, default_region=clean_reg)
+    prober = ping_prober or (_measure_tcp_ping_ms if (runner is not None) else None)
+
+    pings_by_addr: dict[str, int | None] = {}
+    if prober is not None and base_entries:
+        workers = min(8, len(base_entries))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fut_map = {
+                entry["address"]: pool.submit(prober, str(entry["ip"]), int(entry["port"]))
+                for entry in base_entries
+            }
+            for addr, fut in fut_map.items():
+                try:
+                    val = fut.result(timeout=4.0)
+                    pings_by_addr[addr] = int(val) if (val is not None and int(val) >= 0) else None
+                except Exception:
+                    pings_by_addr[addr] = None
+
+    is_same_active_opera = cur["mode"] == "opera_auto" and cur["opera_region"] == clean_reg
+    cur_override = cur["opera_server_override"] if is_same_active_opera else ""
+    cur_exit_ip = cur["exit_ip"] if (is_same_active_opera and cur["status"] == "active") else ""
+
+    servers: list[dict[str, Any]] = []
+    for entry in base_entries:
+        addr = str(entry["address"])
+        ip_str = str(entry["ip"])
+        p_ms = pings_by_addr.get(addr) if prober is not None else None
+        reachable = p_ms is not None
+        servers.append(
+            {
+                "address": addr,
+                "host": str(entry["host"]),
+                "ip": ip_str,
+                "port": int(entry["port"]),
+                "region": clean_reg,
+                "ping_ms": max(1, p_ms) if p_ms is not None else None,
+                "reachable": reachable,
+                "is_pinned": bool(cur_override and cur_override == addr),
+                "is_active_exit": bool(cur_exit_ip and cur_exit_ip == ip_str),
+            }
+        )
+
+    servers.sort(
+        key=lambda s: (
+            0 if s["reachable"] else 1,
+            s["ping_ms"] if s["ping_ms"] is not None else 999_999,
+            s["ip"],
+            s["port"],
+        )
+    )
+
+    return {
+        "region": clean_reg,
+        "current_mode": cur["mode"],
+        "current_region": cur["opera_region"],
+        "current_override": cur["opera_server_override"],
+        "current_exit_ip": cur["exit_ip"],
+        "servers": servers,
+    }
+
+
+def _invoke_opera_applier(
+    applier: Callable[..., None],
+    state_dir: Path,
+    region: str,
+    server_override: str = "",
+) -> None:
+    """Invoke `opera_applier` compatibly across both 2-arg `(state_dir, region)` and 3-arg `(..., server_override)`."""
+    try:
+        sig = inspect.signature(applier)
+        params = list(sig.parameters.values())
+        accepts_three = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+        ) or sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ) >= 3
+    except (TypeError, ValueError):
+        accepts_three = True
+
+    if accepts_three:
+        applier(state_dir, region, server_override)
+    else:
+        applier(state_dir, region)
+
+
+def _bring_up_opera_proxy_linux(_state_dir: Path, region: str, server_override: str = "") -> None:
+    """Install/update `combain-opera-proxy.service` (`DynamicUser=yes`, `/run/combain-opera`) and wait for `127.0.0.1:14080`."""
+    clean_reg = region if region in VALID_OPERA_REGIONS else "EU"
+    clean_override = validate_opera_server_override(server_override)
+    bin_path = _ensure_opera_proxy_binary_linux()
     unit_path = Path("/etc/systemd/system/combain-opera-proxy.service")
+    selection_flags = (
+        f"-override-proxy-address {clean_override} "
+        if clean_override
+        else (
+            "-server-selection fastest "
+            "-server-selection-timeout 12s "
+            "-server-selection-dl-limit 32768 "
+        )
+    )
+    desc_suffix = f"{clean_reg} pinned {clean_override}" if clean_override else clean_reg
     exec_cmd = (
         f"{bin_path} "
         f"-country {clean_reg} "
         f"-bind-address {OPERA_PROXY_LISTEN} "
-        "-server-selection fastest "
-        "-server-selection-timeout 12s "
-        "-server-selection-dl-limit 32768 "
+        f"{selection_flags}"
         "-timeout 10s "
         "-init-retries 3 "
         "-init-retry-interval 2s "
@@ -1045,7 +1342,7 @@ def _bring_up_opera_proxy_linux(_state_dir: Path, region: str) -> None:
     )
     unit_path.write_text(
         "[Unit]\n"
-        f"Description=Server-Combain Opera Regional Bypass Proxy ({clean_reg})\n"
+        f"Description=Server-Combain Opera Regional Bypass Proxy ({desc_suffix})\n"
         "After=network-online.target\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
@@ -1067,7 +1364,7 @@ def _bring_up_opera_proxy_linux(_state_dir: Path, region: str) -> None:
     subprocess.run(["systemctl", "enable", "combain-opera-proxy.service"], capture_output=True, timeout=10, check=False)
     subprocess.run(["systemctl", "restart", "combain-opera-proxy.service"], capture_output=True, timeout=15, check=True)
 
-    # Wait up to 9s for opera-proxy to finish fastest-node selection (<1s with dl-limit 32768) and bind 127.0.0.1:14080
+    # Wait up to 9s for opera-proxy to finish fastest-node selection (<1s with dl-limit 32768 / instant when pinned) and bind 127.0.0.1:14080
     deadline = time.monotonic() + 9.0
     while time.monotonic() < deadline:
         try:
@@ -1188,17 +1485,19 @@ def enable_opera_tunnel(
     state_dir: Path,
     *,
     region: str = "",
+    server_override: str = "",
     role: str = "exit",
     node_country: str = "",
-    opera_applier: Callable[[Path, str], None] | None = None,
+    opera_applier: Callable[..., None] | None = None,
     proxy_prober: Callable[..., tuple[bool, dict[str, str], str]] | None = None,
     netns_teardown: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
-    """Enable 1-click Opera Regional Proxy (`AM` | `EU` | `AS`) on `127.0.0.1:14080` and verify exit IP."""
+    """Enable 1-click Opera Regional Proxy (`AM` | `EU` | `AS`, auto fastest or pinned server) on `127.0.0.1:14080`."""
     cur = get_local_wg_state(state_dir, role=role, node_country=node_country)
     clean_reg = (region or "").strip().upper() or cur["recommended_opera_region"]
     if clean_reg not in VALID_OPERA_REGIONS:
         raise ValueError(f"Недопустимый регион Opera {region!r} (ожидается AM, EU или AS).")
+    clean_override = validate_opera_server_override(server_override)
 
     teardown_ns = netns_teardown or (_tear_down_netns_linux if _is_linux_root_runtime() else None)
     if teardown_ns is not None:
@@ -1215,7 +1514,7 @@ def enable_opera_tunnel(
     last_err = ""
     if applier is not None:
         try:
-            applier(state_dir, clean_reg)
+            _invoke_opera_applier(applier, state_dir, clean_reg, clean_override)
         except Exception as exc:
             ok = False
             last_err = str(exc)
@@ -1227,12 +1526,18 @@ def enable_opera_tunnel(
     exit_cc = (trace_info.get("loc") or "").upper()[:2]
     if ok and not exit_cc and prober is None:
         exit_cc = default_cc_map.get(clean_reg, "")
+    exit_ip = trace_info.get("ip", "")
+    if ok and not exit_ip and prober is None and clean_override:
+        cand_host = urllib.parse.urlsplit(f"//{clean_override}").hostname or ""
+        if _is_ip_literal(cand_host):
+            exit_ip = cand_host
 
     state_obj = {
         "mode": "opera_auto",
         "status": "active" if ok else "degraded",
         "opera_region": clean_reg,
-        "exit_ip": trace_info.get("ip", ""),
+        "opera_server_override": clean_override,
+        "exit_ip": exit_ip,
         "exit_country": exit_cc,
         "warp_plus": False,
         "endpoint": OPERA_PROXY_LISTEN,
@@ -1700,12 +2005,23 @@ def check_wg_tunnel_health(
         if p_proxy is None:
             return cur, False
         primary_ok, trace_info, err_msg = p_proxy("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
+        cur_override = str(cur.get("opera_server_override") or "")
         if not primary_ok and op_apply is not None:
             try:
-                op_apply(state_dir, cur["opera_region"])
+                _invoke_opera_applier(op_apply, state_dir, cur["opera_region"], cur_override)
                 primary_ok, trace_info, err_msg = p_proxy("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
             except Exception as exc:
                 err_msg = str(exc)
+            # If a manually pinned Opera server went offline, automatically fall back to auto-fastest in the SAME region
+            # before ever dropping to a different country's cluster peer!
+            if not primary_ok and cur_override:
+                try:
+                    _invoke_opera_applier(op_apply, state_dir, cur["opera_region"], "")
+                    primary_ok, trace_info, err_msg = p_proxy("http_connect", OPERA_PROXY_LISTEN_HOST, OPERA_PROXY_LISTEN_PORT)
+                    if primary_ok:
+                        _save_local_wg_state(state_dir, {"opera_server_override": ""})
+                except Exception as exc:
+                    err_msg = str(exc)
         chosen_ep = OPERA_PROXY_LISTEN
     elif mode == "custom_proxy":
         p_proxy = proxy_prober or (_probe_proxy_trace_runtime if _is_linux_root_runtime() else None)

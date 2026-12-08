@@ -91,6 +91,7 @@ from .mesh_sync import (
 from ..py_helpers.warp_manager import (
     check_wg_tunnel_health,
     disable_wg_tunnel,
+    discover_opera_servers,
     enable_custom_proxy_tunnel,
     enable_custom_wg_tunnel,
     enable_mesh_peer_tunnel,
@@ -1222,6 +1223,8 @@ class _SharedApiContext:
         warp_trace_prober: Any | None = None,
         warp_netns_applier: Any | None = None,
         opera_applier: Any | None = None,
+        opera_list_runner: Any | None = None,
+        opera_ping_prober: Any | None = None,
         proxy_trace_prober: Any | None = None,
         peer_tcp_prober: Any | None = None,
     ) -> None:
@@ -1245,6 +1248,8 @@ class _SharedApiContext:
         self.warp_trace_prober = warp_trace_prober
         self.warp_netns_applier = warp_netns_applier
         self.opera_applier = opera_applier
+        self.opera_list_runner = opera_list_runner
+        self.opera_ping_prober = opera_ping_prober
         self.proxy_trace_prober = proxy_trace_prober
         self.peer_tcp_prober = peer_tcp_prober
 
@@ -3030,10 +3035,30 @@ class MeshRequestHandler(BaseHTTPRequestHandler):
         local_cc = ctx.resolve_local_country()
 
         try:
+            if action == "list_opera_servers":
+                discovery = discover_opera_servers(
+                    ctx.state_dir,
+                    region=str(data.get("region") or ""),
+                    role=role,
+                    node_country=local_cc,
+                    list_runner=ctx.opera_list_runner,
+                    ping_prober=ctx.opera_ping_prober,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **discovery,
+                        "wg_local": get_local_wg_state(ctx.state_dir, role=role, node_country=local_cc),
+                    },
+                    headers,
+                )
+                return
             if action == "enable_opera":
                 wg_state = enable_opera_tunnel(
                     ctx.state_dir,
                     region=str(data.get("region") or ""),
+                    server_override=str(data.get("server_override") or ""),
                     role=role,
                     node_country=local_cc,
                     opera_applier=ctx.opera_applier,
@@ -3976,6 +4001,8 @@ class MeshAPIServer:
         warp_trace_prober: Any | None = None,
         warp_netns_applier: Any | None = None,
         opera_applier: Any | None = None,
+        opera_list_runner: Any | None = None,
+        opera_ping_prober: Any | None = None,
         proxy_trace_prober: Any | None = None,
         peer_tcp_prober: Any | None = None,
     ) -> None:
@@ -4008,6 +4035,8 @@ class MeshAPIServer:
             warp_trace_prober=warp_trace_prober,
             warp_netns_applier=warp_netns_applier,
             opera_applier=opera_applier,
+            opera_list_runner=opera_list_runner,
+            opera_ping_prober=opera_ping_prober,
             proxy_trace_prober=proxy_trace_prober,
             peer_tcp_prober=peer_tcp_prober,
         )

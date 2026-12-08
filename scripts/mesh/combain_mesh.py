@@ -1104,6 +1104,7 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
     from scripts.py_helpers.warp_manager import (
         check_wg_tunnel_health,
         disable_wg_tunnel,
+        discover_opera_servers,
         enable_custom_proxy_tunnel,
         enable_custom_wg_tunnel,
         enable_mesh_peer_tunnel,
@@ -1144,10 +1145,35 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
                     )
                 else:
                     st = cur_st
+            elif cmd == "wg-list-opera":
+                disc = discover_opera_servers(
+                    sdir,
+                    region=getattr(args, "region", ""),
+                    role=role,
+                    node_country=node_cc,
+                )
+                if getattr(args, "json", False):
+                    print(json.dumps(disc, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"[OK] Opera servers ({disc['region']}, active_ip={disc['current_exit_ip'] or '-'}, "
+                        f"pinned={disc['current_override'] or 'auto'}):"
+                    )
+                    for srv in disc["servers"]:
+                        p_str = f"{srv['ping_ms']} ms" if srv["ping_ms"] is not None else "offline"
+                        flags = []
+                        if srv["is_pinned"]:
+                            flags.append("PINNED")
+                        if srv["is_active_exit"]:
+                            flags.append("ACTIVE")
+                        fl_txt = f" [{', '.join(flags)}]" if flags else ""
+                        print(f"  - {srv['address']:21s} ({srv['host']}) -> {p_str}{fl_txt}")
+                return 0
             elif cmd == "wg-enable-opera":
                 st = enable_opera_tunnel(
                     sdir,
                     region=getattr(args, "region", ""),
+                    server_override=getattr(args, "server", ""),
                     role=role,
                     node_country=node_cc,
                 )
@@ -1241,7 +1267,8 @@ def cmd_wg_tunnel_cli(args: argparse.Namespace) -> int:
         else:
             extra_lbl = ""
             if st["mode"] == "opera_auto":
-                extra_lbl = f" opera_region={st.get('opera_region')}"
+                ov_txt = f" server={st.get('opera_server_override') or 'auto'}"
+                extra_lbl = f" opera_region={st.get('opera_region')}{ov_txt}"
             elif st["mode"] == "custom_proxy":
                 extra_lbl = f" proxy={st.get('masked_proxy_url') or '-'}"
             elif st["mode"] == "mesh_peer":
@@ -1599,8 +1626,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Multi-engine Bypass (Opera / WG / WARP / Cluster Peer / Custom Proxy) & 3-mode DNS rules CLI
     sub.add_parser("wg-status", parents=[common], help="Show local Bypass status and run healthcheck")
 
+    p_wglo = sub.add_parser("wg-list-opera", parents=[common], help="List Opera Regional Proxy servers sorted by ping")
+    p_wglo.add_argument("--region", default="", help="Opera region: AM, EU, AS, or empty for recommended")
+
     p_wgeo = sub.add_parser("wg-enable-opera", parents=[common], help="Enable 1-click Opera Regional Proxy (AM/EU/AS)")
     p_wgeo.add_argument("--region", default="", help="Opera region: AM (Americas/US), EU (Europe), AS (Asia), or empty for auto")
+    p_wgeo.add_argument("--server", default="", help="Optional manual server IP:port override (or 'auto' for fastest)")
     p_wgeo.add_argument("--no-sync", action="store_true")
 
     p_wgew = sub.add_parser("wg-enable-warp", parents=[common], help="Enable 1-click Cloudflare WARP bypass")
@@ -1646,6 +1677,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init_node(args)
     if cmd in (
         "wg-status",
+        "wg-list-opera",
         "wg-enable-opera",
         "wg-enable-warp",
         "wg-set-custom",

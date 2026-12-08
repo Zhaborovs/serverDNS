@@ -343,6 +343,97 @@
     background: rgba(16,185,129,0.2);
     color: #6ee7b7;
   }
+  .opera-srv-box {
+    margin-top: 12px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .opera-srv-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: rgba(255,255,255,0.02);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .opera-srv-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 290px;
+    overflow-y: auto;
+  }
+  .opera-srv-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(38,49,69,0.65);
+    transition: background 0.12s;
+  }
+  .opera-srv-row:last-child { border-bottom: none; }
+  .opera-srv-row:hover { background: rgba(255,255,255,0.025); }
+  .opera-srv-row.selected-row {
+    background: rgba(139,92,246,0.12);
+  }
+  .opera-srv-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 210px;
+  }
+  .opera-srv-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .opera-rank {
+    display: inline-block;
+    min-width: 24px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .ping-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 62px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    border: 1px solid transparent;
+  }
+  .ping-fast {
+    background: rgba(16,185,129,0.16);
+    border-color: rgba(16,185,129,0.35);
+    color: #6ee7b7;
+  }
+  .ping-good {
+    background: rgba(59,130,246,0.16);
+    border-color: rgba(59,130,246,0.35);
+    color: #93c5fd;
+  }
+  .ping-mid {
+    background: rgba(245,158,11,0.16);
+    border-color: rgba(245,158,11,0.35);
+    color: #fcd34d;
+  }
+  .ping-dead {
+    background: rgba(148,163,184,0.12);
+    border-color: rgba(148,163,184,0.25);
+    color: var(--muted);
+  }
 
   /* Sticky Unsaved Changes & Jump Guard Bars */
   .dirty-bar {
@@ -895,7 +986,7 @@
           <button id="wgTabProxyBtn" class="btn btn-sm" type="button">🔌 Свой Proxy</button>
         </div>
 
-        <!-- Вкладка 1: Opera Регион (AM / EU / AS) -->
+        <!-- Вкладка 1: Opera Регион (AM / EU / AS + выбор сервера по пингу) -->
         <div id="wgPaneOpera">
           <div class="section-sub" style="margin-bottom:10px">
             Бесплатный региональный IPv4 без регистрации аккаунта. Полностью игнорирует ошибочный RIPE GeoIP хостера — работает и для <b>Google Gemini / AI Studio</b>, и для IPv4-сайтов (<span class="mono-url">2ip.io</span>) как в Smart DNS, так и в VPN.
@@ -916,6 +1007,21 @@
               </button>
             </div>
             <button id="wgApplyOperaBtn" class="btn btn-wg" type="button">⚡ Включить Opera Байпас</button>
+            <button id="wgScanOperaBtn" class="btn" type="button" title="Получить список всех доступных серверов Opera в выбранном регионе и отсортировать их по реальному пингу от этого VPS">📡 Серверы и пинг</button>
+          </div>
+          <div id="wgOperaPinRow" class="actions-row hidden" style="margin-top:9px;align-items:center">
+            <span id="wgOperaPinBadge" class="badge b-cdn"></span>
+            <button id="wgResetOperaAutoBtn" class="btn btn-sm hidden" type="button">⚡ Сбросить на Авто (по пингу)</button>
+          </div>
+          <div id="wgOperaServersBox" class="opera-srv-box hidden">
+            <div class="opera-srv-head">
+              <span id="wgOperaServersTitle">Серверы Opera (отсортированы по пингу от этого VPS)</span>
+              <div class="actions-row">
+                <button id="wgRefreshOperaServersBtn" class="btn btn-sm" type="button">↻ Обновить пинг</button>
+                <button id="wgCloseOperaServersBtn" class="btn btn-sm" type="button">Скрыть</button>
+              </div>
+            </div>
+            <div id="wgOperaServersList" class="opera-srv-list"></div>
           </div>
         </div>
 
@@ -1128,6 +1234,7 @@
     exit_ip: "",
     exit_country: "",
     opera_region: "",
+    opera_server_override: "",
     recommended_opera_region: "",
     warp_plus: false,
     endpoint: "",
@@ -1156,6 +1263,9 @@
   var wgActiveWgSubTab = "custom";
   var selectedOperaRegion = "";
   var userTouchedOperaRegion = false;
+  var operaServersByRegion = {};
+  var operaServersBoxOpen = false;
+  var operaServersLoadingRegion = "";
   var pendingJumpTargetNode = null;
   var draftAddDomainInputs = {};
 
@@ -2247,7 +2357,11 @@
         ? ("Выходной IP: " + wgLocal.exit_ip + (wgLocal.exit_country ? " (" + wgLocal.exit_country + ")" : ""))
         : "Маршрут активен";
       var epPart = "";
-      if (mode === "custom_proxy" && wgLocal.masked_proxy_url) {
+      if (mode === "opera_auto") {
+        epPart = wgLocal.opera_server_override
+          ? (" • Закреплён узел: " + wgLocal.opera_server_override)
+          : " • Узел: Авто по пингу";
+      } else if (mode === "custom_proxy" && wgLocal.masked_proxy_url) {
         epPart = " • Прокси: " + wgLocal.masked_proxy_url;
       } else if (mode === "custom_wg" && wgLocal.endpoint) {
         epPart = " • Endpoint: " + wgLocal.endpoint;
@@ -2295,16 +2409,22 @@
       document.getElementById("wgDisableBtn").textContent = "Отключить";
     }
 
-    // Opera region segmented buttons state
+    // Opera region segmented buttons state + manual server picker
     var operaSeg = document.getElementById("wgOperaRegionSeg");
     Array.prototype.forEach.call(operaSeg.querySelectorAll(".route-seg-btn"), function(b) {
       var r = b.getAttribute("data-region");
       b.classList.toggle("active-wg", r === selectedOperaRegion);
     });
-    document.getElementById("wgApplyOperaBtn").textContent =
-      (mode === "opera_auto" && st === "active" && wgLocal.opera_region === selectedOperaRegion)
-        ? ("✓ Активен Opera " + formatOperaRegionTitle(selectedOperaRegion) + " (обновить)")
-        : ("⚡ Включить Opera " + formatOperaRegionTitle(selectedOperaRegion));
+    var isSameActiveOpera = (mode === "opera_auto" && st === "active" && wgLocal.opera_region === selectedOperaRegion);
+    var curOverrideForReg = (mode === "opera_auto" && wgLocal.opera_region === selectedOperaRegion)
+      ? String(wgLocal.opera_server_override || "")
+      : "";
+    document.getElementById("wgApplyOperaBtn").textContent = isSameActiveOpera
+      ? (curOverrideForReg
+          ? ("✓ Активен " + curOverrideForReg + " (обновить)")
+          : ("✓ Активен Opera " + formatOperaRegionTitle(selectedOperaRegion) + " • Авто (обновить)"))
+      : ("⚡ Включить Opera " + formatOperaRegionTitle(selectedOperaRegion) + " (Авто)");
+    renderOperaServerPicker();
 
     // Saved WG .conf & Saved Custom Proxy hints
     var savedHint = document.getElementById("wgSavedConfHint");
@@ -3009,19 +3129,217 @@
     renderWgCard();
   });
 
+  function buildOperaPingPill(pingMs, reachable) {
+    if (!reachable || pingMs === null || pingMs === undefined) {
+      return el("span", "ping-pill ping-dead", "недоступен");
+    }
+    var ms = Math.max(1, parseInt(pingMs, 10) || 1);
+    var cls = ms <= 55 ? "ping-fast" : (ms <= 140 ? "ping-good" : "ping-mid");
+    return el("span", "ping-pill " + cls, ms + " мс");
+  }
+
+  function renderOperaServerPicker() {
+    var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    var isOperaHere = !!(wgLocal && wgLocal.mode === "opera_auto" && wgLocal.opera_region === reg);
+    var curOverride = isOperaHere ? String(wgLocal.opera_server_override || "") : "";
+    var curExitIp = (isOperaHere && wgLocal.status === "active") ? String(wgLocal.exit_ip || "") : "";
+
+    var pinRow = document.getElementById("wgOperaPinRow");
+    var pinBadge = document.getElementById("wgOperaPinBadge");
+    var resetAutoBtn = document.getElementById("wgResetOperaAutoBtn");
+    if (isOperaHere) {
+      pinRow.classList.remove("hidden");
+      if (curOverride) {
+        pinBadge.className = "badge b-cdn";
+        pinBadge.textContent = "📌 Вручную закреплён сервер: " + curOverride + (curExitIp ? (" • Выход: " + curExitIp) : "");
+        resetAutoBtn.classList.remove("hidden");
+      } else {
+        pinBadge.className = "badge b-ok";
+        pinBadge.textContent = "⚡ Выбор сервера: Авто (самый быстрый по пингу)" + (curExitIp ? (" • Текущий IP: " + curExitIp) : "");
+        resetAutoBtn.classList.add("hidden");
+      }
+    } else {
+      pinRow.classList.add("hidden");
+      resetAutoBtn.classList.add("hidden");
+    }
+
+    var scanBtn = document.getElementById("wgScanOperaBtn");
+    var isLoading = operaServersLoadingRegion === reg;
+    scanBtn.disabled = isLoading;
+    scanBtn.textContent = isLoading
+      ? "⏳ Замер пинга…"
+      : (operaServersBoxOpen ? "📡 Обновить список и пинг" : "📡 Серверы и пинг");
+
+    var box = document.getElementById("wgOperaServersBox");
+    box.classList.toggle("hidden", !operaServersBoxOpen);
+    if (!operaServersBoxOpen) return;
+
+    var listEl = document.getElementById("wgOperaServersList");
+    listEl.replaceChildren();
+    var cached = operaServersByRegion[reg];
+    var servers = (cached && Array.isArray(cached.servers)) ? cached.servers : [];
+
+    document.getElementById("wgOperaServersTitle").textContent = isLoading
+      ? ("⏳ Сканирование серверов Opera • " + formatOperaRegionTitle(reg) + " и замер TCP-пинга от VPS…")
+      : ("Серверы Opera • " + formatOperaRegionTitle(reg) + " (" + servers.length + " узлов, сортировка по возрастанию пинга)");
+
+    var refreshSmallBtn = document.getElementById("wgRefreshOperaServersBtn");
+    refreshSmallBtn.disabled = isLoading;
+
+    // 1. Auto-Fastest row at the very top
+    var autoSelected = isOperaHere && !curOverride && wgLocal.status === "active";
+    var autoRow = el("div", "opera-srv-row" + (autoSelected ? " selected-row" : ""));
+    var autoLeft = el("div", "opera-srv-left");
+    autoLeft.append(
+      el("span", "opera-rank", "⚡"),
+      el("span", "", "Авто-выбор (самый быстрый сервер)"),
+      el("span", "star-pill", "Рекомендуется")
+    );
+    var autoRight = el("div", "opera-srv-right");
+    if (autoSelected) {
+      autoRight.appendChild(el("span", "badge b-ok", "✓ Активен (Авто)"));
+    } else {
+      var btnPickAuto = el("button", "btn btn-sm btn-wg", "Выбрать Авто");
+      btnPickAuto.type = "button";
+      btnPickAuto.addEventListener("click", function(ev) {
+        wgTunnelAction(
+          { action: "enable_opera", region: reg, server_override: "" },
+          ev.currentTarget,
+          "⏳ Включение Авто…",
+          "✓ Включён авто-выбор быстрейшего сервера Opera " + formatOperaRegionTitle(reg) + "!"
+        );
+      });
+      autoRight.appendChild(btnPickAuto);
+    }
+    autoRow.append(autoLeft, autoRight);
+    listEl.appendChild(autoRow);
+
+    if (isLoading && servers.length === 0) {
+      var loadingBox = el("div", "section-sub", "Опрашиваем пул серверов Opera и параллельно измеряем задержку до каждого IP…");
+      loadingBox.style.padding = "14px 12px";
+      listEl.appendChild(loadingBox);
+      return;
+    }
+
+    if (!isLoading && servers.length === 0) {
+      var emptyRow = el("div", "section-sub", "Список серверов пока пуст. Нажмите «↻ Обновить пинг» для повторного сканирования.");
+      emptyRow.style.padding = "14px 12px";
+      listEl.appendChild(emptyRow);
+      return;
+    }
+
+    servers.forEach(function(srv, idx) {
+      var addr = String(srv.address || (srv.ip + ":" + (srv.port || 443)));
+      var isPinnedHere = isOperaHere && curOverride === addr;
+      var isCurrentExit = isOperaHere && curExitIp && curExitIp === String(srv.ip || "");
+
+      var row = el("div", "opera-srv-row" + ((isPinnedHere || (isCurrentExit && !curOverride)) ? " selected-row" : ""));
+      var left = el("div", "opera-srv-left");
+      left.appendChild(el("span", "opera-rank", "#" + (idx + 1)));
+      left.appendChild(el("span", "mono-url", addr));
+      if (srv.host) {
+        left.appendChild(el("span", "host-pill", srv.host));
+      }
+      if (isPinnedHere) {
+        left.appendChild(el("span", "badge b-cdn", "📌 Закреплён"));
+      }
+      if (isCurrentExit) {
+        left.appendChild(el("span", "badge b-ok", "🟢 Активный выход"));
+      }
+
+      var right = el("div", "opera-srv-right");
+      right.appendChild(buildOperaPingPill(srv.ping_ms, srv.reachable !== false));
+
+      var btnPick = el(
+        "button",
+        "btn btn-sm" + (!isPinnedHere && idx === 0 && srv.reachable !== false ? " btn-accent" : ""),
+        isPinnedHere ? "↻ Переподключить" : "Выбрать"
+      );
+      btnPick.type = "button";
+      if (srv.reachable === false && !isPinnedHere) {
+        btnPick.title = "Сервер не ответил на TCP-пинг, но при желании можно попробовать подключиться";
+      }
+      btnPick.addEventListener("click", function(ev) {
+        wgTunnelAction(
+          { action: "enable_opera", region: reg, server_override: addr },
+          ev.currentTarget,
+          "⏳ Подключение…",
+          "✓ Закреплён сервер Opera " + addr + " (" + formatOperaRegionTitle(reg) + ")!"
+        );
+      });
+      right.appendChild(btnPick);
+
+      row.append(left, right);
+      listEl.appendChild(row);
+    });
+  }
+
+  function scanOperaServers(regionOpt) {
+    var reg = normalizeOperaRegion(regionOpt || selectedOperaRegion || getRecommendedOperaRegion());
+    operaServersBoxOpen = true;
+    operaServersLoadingRegion = reg;
+    document.getElementById("wgActionErr").textContent = "";
+    renderOperaServerPicker();
+
+    apiFetch("/api/dns/wg-tunnel", "POST", { action: "list_opera_servers", region: reg }).then(function(res) {
+      if (operaServersLoadingRegion === reg) operaServersLoadingRegion = "";
+      if (res.status === 200 && res.body && res.body.ok) {
+        if (res.body.wg_local) wgLocal = Object.assign(wgLocal, res.body.wg_local);
+        operaServersByRegion[reg] = {
+          servers: Array.isArray(res.body.servers) ? res.body.servers : [],
+          fetchedAt: Date.now()
+        };
+        renderWgCard();
+      } else {
+        var msg = (res.body && (res.body.message || res.body.error)) || ("Код " + res.status);
+        document.getElementById("wgActionErr").textContent = "Ошибка сканирования Opera: " + msg;
+        renderOperaServerPicker();
+      }
+    }).catch(function() {
+      if (operaServersLoadingRegion === reg) operaServersLoadingRegion = "";
+      document.getElementById("wgActionErr").textContent = "Сетевая ошибка при сканировании серверов Opera";
+      renderOperaServerPicker();
+    });
+  }
+
   Array.prototype.forEach.call(document.getElementById("wgOperaRegionSeg").querySelectorAll(".route-seg-btn"), function(btn) {
     btn.addEventListener("click", function() {
       selectedOperaRegion = normalizeOperaRegion(btn.getAttribute("data-region"));
       userTouchedOperaRegion = true;
       renderWgCard();
+      if (operaServersBoxOpen && !operaServersByRegion[selectedOperaRegion]) {
+        scanOperaServers(selectedOperaRegion);
+      }
     });
+  });
+
+  document.getElementById("wgScanOperaBtn").addEventListener("click", function() {
+    var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    scanOperaServers(reg);
+  });
+  document.getElementById("wgRefreshOperaServersBtn").addEventListener("click", function() {
+    var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    scanOperaServers(reg);
+  });
+  document.getElementById("wgCloseOperaServersBtn").addEventListener("click", function() {
+    operaServersBoxOpen = false;
+    renderOperaServerPicker();
+  });
+  document.getElementById("wgResetOperaAutoBtn").addEventListener("click", function(e) {
+    var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    wgTunnelAction(
+      { action: "enable_opera", region: reg, server_override: "" },
+      e.currentTarget,
+      "⏳ Сброс на Авто…",
+      "✓ Включён автоматический выбор быстрейшего сервера Opera!"
+    );
   });
 
   document.getElementById("wgQuickWarpBtn").addEventListener("click", function(e) {
     var rec = getRecommendedOperaRegion();
     selectedOperaRegion = rec;
     wgTunnelAction(
-      { action: "enable_opera", region: rec },
+      { action: "enable_opera", region: rec, server_override: "" },
       e.currentTarget,
       "⏳ Запуск Opera…",
       "✓ Байпас Opera " + formatOperaRegionTitle(rec) + " включён!"
@@ -3030,13 +3348,16 @@
 
   document.getElementById("wgApplyOperaBtn").addEventListener("click", function(e) {
     var reg = normalizeOperaRegion(selectedOperaRegion || getRecommendedOperaRegion());
+    var keepOverride = (wgLocal && wgLocal.mode === "opera_auto" && wgLocal.opera_region === reg && wgLocal.opera_server_override)
+      ? String(wgLocal.opera_server_override)
+      : "";
     wgTunnelAction(
-      { action: "enable_opera", region: reg },
+      { action: "enable_opera", region: reg, server_override: keepOverride },
       e.currentTarget,
       "⏳ Подключение Opera…",
       "✓ Байпас Opera " + formatOperaRegionTitle(reg) + " активирован!",
       function() {
-        wgConfigDrawerOpen = false;
+        if (!operaServersBoxOpen) wgConfigDrawerOpen = false;
       }
     );
   });

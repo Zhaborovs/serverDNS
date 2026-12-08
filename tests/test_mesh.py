@@ -2555,6 +2555,209 @@ class TestCombainMesh(unittest.TestCase):
             db_usa.close()
             db_de.close()
 
+    def test_opera_server_discovery_ping_sort_manual_pin_and_same_region_self_heal(self) -> None:
+        """
+        Verify Opera server discovery, ping sorting, manual server pinning, and intra-region self-heal:
+          1. `list_opera_servers` strips `Proxy-Authorization` secrets, filters non-global IPs,
+             measures parallel TCP pings, and sorts reachable servers ascending by `ping_ms` (offline last).
+          2. `enable_opera` with `server_override` rejects loopback/RFC1918/flag-injection/arbitrary hosts (`400`),
+             pins a valid Opera server (`77.111.246.61:443`), and exposes `opera_server_override` + `is_pinned`.
+          3. If a manually pinned Opera IP dies, `check_wg_tunnel_health` automatically falls back to auto-fastest
+             in the SAME Opera region (`AM`) before dropping to another country's cluster peer.
+        """
+        from scripts.py_helpers.warp_manager import check_wg_tunnel_health
+
+        sdir = self.tmpdir / "opera_pin_node"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "state.env").write_text(
+            'SERVER_IP="80.66.75.131"\n'
+            'BASE_DOMAIN="usa.example.net"\n'
+            'DNS_DOMAIN="dns.usa.example.net"\n'
+            'USERS_ADMIN_USER="admin"\n'
+            'USERS_ADMIN_PASS="PinPass123!"\n',
+            encoding="utf-8",
+        )
+        sni_conf = sdir / "sniproxy.conf"
+        sni_conf.write_text("# init\n", encoding="utf-8")
+
+        applied_calls: list[tuple[str, str]] = []
+        active_opera_override = {"val": ""}
+        dead_overrides: set[str] = set()
+
+        def _opera_applier_3arg(_d: Path, reg: str, srv_override: str = "") -> None:
+            applied_calls.append((reg, srv_override))
+            active_opera_override["val"] = srv_override
+
+        def _opera_list_runner(reg: str) -> str:
+            return (
+                "Proxy login: SECRET_OPERA_LOGIN_DO_NOT_LEAK\n"
+                "Proxy password: SECRET_JWT_PASSWORD_DO_NOT_LEAK\n"
+                "Proxy-Authorization: Basic U0VDUkVUX0JBU0lDX1RPS0VO\n\n"
+                "country_code,country_name,host,ip_address,port\n"
+                f"{reg},Americas,am0.sec-tunnel.com,77.111.246.38,443\n"
+                f"{reg},Americas,am1.sec-tunnel.com,77.111.246.61,443\n"
+                f"{reg},Americas,am2.sec-tunnel.com,77.111.246.99,443\n"
+                f"{reg},Internal,bad.sec-tunnel.com,127.0.0.1,443\n"
+            )
+
+        ping_table = {
+            "77.111.246.38": 42,
+            "77.111.246.61": 11,
+            "77.111.246.99": None,  # offline
+        }
+
+        def _opera_ping_prober(ip: str, _port: int) -> int | None:
+            return ping_table.get(ip)
+
+        def _proxy_prober(
+            _utype: str,
+            _host: str,
+            _port: int,
+            _u: str = "",
+            _p: str = "",
+            timeout_sec: float = 7.0,
+        ) -> tuple[bool, dict[str, str], str]:
+            cur_ov = active_opera_override["val"]
+            if cur_ov and cur_ov in dead_overrides:
+                return False, {}, f"pinned {cur_ov} offline"
+            ip_out = cur_ov.split(":", 1)[0] if cur_ov else "77.111.246.61"
+            return True, {"ip": ip_out, "loc": "US"}, ""
+
+        db = MeshDB(sdir / "mesh.db")
+        srv = MeshAPIServer(
+            db,
+            "node-usa",
+            TEST_SECRET,
+            bind_host="127.0.0.1",
+            port=0,
+            state_dir=sdir,
+            users_admin_path="adm-pin",
+            admin_username="admin",
+            admin_password="PinPass123!",
+            admin_fail_delay_sec=0.0,
+            agh_api_base_url="",
+            sniproxy_conf_path=sni_conf,
+            opera_applier=_opera_applier_3arg,
+            opera_list_runner=_opera_list_runner,
+            opera_ping_prober=_opera_ping_prober,
+            proxy_trace_prober=_proxy_prober,
+        )
+        srv.start()
+        try:
+            db.upsert_node(
+                node_id="node-usa",
+                name="USA",
+                role="exit",
+                country_code="US",
+                country_locked=1,
+                public_ip="80.66.75.131",
+                mesh_ip="10.99.0.1",
+                base_domain="usa.example.net",
+                dns_domain="dns.usa.example.net",
+            )
+            adm = f"http://127.0.0.1:{srv.actual_port}/adm-pin"
+            st_l, hdr_l, raw_l = _http_request(
+                f"{adm}/api/login",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"username": "admin", "password": "PinPass123!"}).encode(),
+            )
+            self.assertEqual(st_l, 200)
+            cookie = hdr_l.get("Set-Cookie", "").split(";", 1)[0]
+            csrf = json.loads(raw_l)["csrf_token"]
+            hdrs = {"Content-Type": "application/json", "Cookie": cookie, "X-CSRF-Token": csrf}
+
+            # 1. Discover & sort Opera servers by ascending ping (offline last), zero secret leakage
+            st_ls, _, raw_ls = _http_request(
+                f"{adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps({"action": "list_opera_servers", "region": "AM"}).encode(),
+            )
+            self.assertEqual(st_ls, 200)
+            self.assertNotIn(b"SECRET_OPERA_LOGIN", raw_ls)
+            self.assertNotIn(b"SECRET_JWT_PASSWORD", raw_ls)
+            self.assertNotIn(b"U0VDUkVUX0JBU0lDX1RPS0VO", raw_ls)
+            ls_body = json.loads(raw_ls)
+            self.assertEqual(ls_body["region"], "AM")
+            servers = ls_body["servers"]
+            self.assertEqual(
+                [(s["ip"], s["ping_ms"], s["reachable"]) for s in servers],
+                [
+                    ("77.111.246.61", 11, True),
+                    ("77.111.246.38", 42, True),
+                    ("77.111.246.99", None, False),
+                ],
+            )
+
+            # 2. Reject unsafe manual overrides (loopback, RFC1918, CLI flag injection, non-Opera domain)
+            for bad_srv in (
+                "127.0.0.1:443",
+                "10.99.0.2:443",
+                "-socks-mode",
+                "77.111.246.61:443 -verbosity 10",
+                "evil.example.com:443",
+            ):
+                st_bad, _, _ = _http_request(
+                    f"{adm}/api/dns/wg-tunnel",
+                    method="POST",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {"action": "enable_opera", "region": "AM", "server_override": bad_srv}
+                    ).encode(),
+                )
+                self.assertEqual(st_bad, 400, f"Expected 400 for unsafe server_override={bad_srv!r}")
+
+            # 3. Manually pin `77.111.246.38:443`
+            st_pin, _, raw_pin = _http_request(
+                f"{adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(
+                    {"action": "enable_opera", "region": "AM", "server_override": "77.111.246.38:443"}
+                ).encode(),
+            )
+            self.assertEqual(st_pin, 200)
+            wg_pin = json.loads(raw_pin)["wg_local"]
+            self.assertEqual(wg_pin["mode"], "opera_auto")
+            self.assertEqual(wg_pin["opera_region"], "AM")
+            self.assertEqual(wg_pin["opera_server_override"], "77.111.246.38:443")
+            self.assertEqual(wg_pin["exit_ip"], "77.111.246.38")
+            self.assertEqual(applied_calls[-1], ("AM", "77.111.246.38:443"))
+
+            # Subsequent scan highlights `77.111.246.38:443` as `is_pinned` and `is_active_exit`
+            _, _, raw_ls2 = _http_request(
+                f"{adm}/api/dns/wg-tunnel",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps({"action": "list_opera_servers", "region": "AM"}).encode(),
+            )
+            s38 = next(s for s in json.loads(raw_ls2)["servers"] if s["ip"] == "77.111.246.38")
+            self.assertTrue(s38["is_pinned"])
+            self.assertTrue(s38["is_active_exit"])
+
+            # 4. Pinned IP `77.111.246.38:443` goes offline -> Watchdog self-heals to Auto-Fastest in SAME region `AM`!
+            dead_overrides.add("77.111.246.38:443")
+            wg_healed, transitioned = check_wg_tunnel_health(
+                sdir,
+                role="exit",
+                node_country="US",
+                db=db,
+                local_node_id="node-usa",
+                explicit_manual_check=True,
+                opera_applier=_opera_applier_3arg,
+                proxy_prober=_proxy_prober,
+            )
+            self.assertFalse(transitioned)  # stayed active without ever dropping!
+            self.assertEqual(wg_healed["status"], "active")
+            self.assertEqual(wg_healed["opera_region"], "AM")
+            self.assertEqual(wg_healed["opera_server_override"], "")
+            self.assertEqual(wg_healed["exit_ip"], "77.111.246.61")
+            self.assertEqual(applied_calls[-1], ("AM", ""))
+        finally:
+            srv.stop()
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
